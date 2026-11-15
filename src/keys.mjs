@@ -163,7 +163,35 @@ export const CDP_MODIFIER_BITS = {
   ctrl: 2,
   meta: 4,
   shift: 8,
+  Alt: 1,
+  Control: 2,
+  Ctrl: 2,
+  Meta: 4,
+  Shift: 8,
 };
+
+const NORMALIZED_CDP_MODIFIERS = {
+  alt: 1,
+  option: 1,
+  opt: 1,
+  ctrl: 2,
+  control: 2,
+  meta: 4,
+  cmd: 4,
+  command: 4,
+  shift: 8,
+};
+
+/**
+ * Returns whether a CDP modifier bitmask includes the named modifier (case-insensitive).
+ */
+export function hasCDPModifier(mask, name) {
+  const bit =
+    CDP_MODIFIER_BITS[name] ??
+    NORMALIZED_CDP_MODIFIERS[String(name || "").trim().toLowerCase()] ??
+    0;
+  return bit > 0 && ((Number(mask) || 0) & bit) !== 0;
+}
 
 /**
  * Parse a key chord string into CDP Input.dispatchKeyEvent parameters.

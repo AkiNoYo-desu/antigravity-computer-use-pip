@@ -1944,3 +1944,331 @@ withExtendedLifetime(delegate) { app.run() }
   assert.match(stdoutLog, /BTN_B_FIRED/, "Long >196pt Bezier pure [x, y] coordinate-only click must fire CoordBtnB");
   assert.match(stdoutLog, /EVENT_DRAG from=\(80,180\) to=\(320,180\)/, "Pure [x, y] coordinate-only drag must land with 1:1 point accuracy");
 });
+
+test("MCP Schema Contract (2d), resolveViewportScrollAnchor (2b), Take Over __AG_CUA_TAKEOVER__ signal (2e), and Active CAPTCHA Interaction Block (2f)", async (t) => {
+  const clientToServer = new PassThrough();
+  const serverToClient = new PassThrough();
+  const { mcp, macBridge, browserManager } = createComputerUseServer({
+    input: clientToServer,
+    output: serverToClient,
+  });
+
+  const mockDom = {
+    url: "https://example.test/workspace",
+    title: "Workspace",
+    captchaSignals: [],
+    mouseWheels: [],
+    mousePresses: 0,
+    insertedTexts: 0,
+  };
+
+  const fakeConn = {
+    targetSessions: new Map([["target-contract-1", "session-contract-1"]]),
+    async ensureTargetSession() {
+      return "session-contract-1";
+    },
+    async send(method, params = {}) {
+      if (method === "Target.getTargetInfo") {
+        return {
+          targetInfo: {
+            targetId: "target-contract-1",
+            title: mockDom.title,
+            url: mockDom.url,
+          },
+        };
+      }
+      if (method === "Input.dispatchMouseEvent") {
+        if (params.type === "mouseWheel") {
+          mockDom.mouseWheels.push({ x: params.x, y: params.y, deltaX: params.deltaX, deltaY: params.deltaY });
+        } else if (params.type === "mousePressed") {
+          mockDom.mousePresses += 1;
+        }
+        return {};
+      }
+      if (method === "Input.insertText") {
+        mockDom.insertedTexts += 1;
+        return {};
+      }
+      if (method === "Runtime.evaluate") {
+        const expr = String(params.expression || "");
+        if (expr === "document.readyState") return { result: { value: "complete" } };
+        if (expr.includes("hasActiveElement") && expr.includes("viewportWidth")) {
+          return {
+            result: {
+              value: {
+                hasActiveElement: false,
+                viewportWidth: 1600,
+                viewportHeight: 1000,
+              },
+            },
+          };
+        }
+        if (expr.includes('Object.defineProperty(window, "__agCuaMap"')) {
+          return {
+            result: {
+              value: {
+                title: mockDom.title,
+                url: mockDom.url,
+                viewport: { width: 1600, height: 1000 },
+                scroll: { x: 0, y: 0 },
+                captchaSignals: mockDom.captchaSignals,
+                lines: ['  [1] button "Verify Human" @(200,200 140x36)'],
+                elementCount: 1,
+              },
+            },
+          };
+        }
+        return { result: { value: { ok: true } } };
+      }
+      return {};
+    },
+    close() {},
+  };
+
+  browserManager.connections.set("ws://mock-contract/browser", fakeConn);
+  const tabCtrl = browserManager.getOrRegisterTabController(
+    "target-contract-1",
+    "iab",
+    "http://127.0.0.1:0",
+    "ws://mock-contract/browser",
+  );
+  browserManager.discoverCDPEndpoints = async () => [
+    {
+      id: "iab",
+      name: "Mock CDP Browser",
+      family: "chromium",
+      type: "iab",
+      httpEndpoint: "http://127.0.0.1:0",
+      wsUrl: "ws://mock-contract/browser",
+      pages: [{ id: "target-contract-1", title: mockDom.title, url: mockDom.url }],
+    },
+  ];
+
+  mcp.start();
+  const responses = new Map();
+  let buf = "";
+  serverToClient.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    let nl;
+    while ((nl = buf.indexOf("\n")) !== -1) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.id != null && responses.has(msg.id)) {
+        responses.get(msg.id)(msg);
+        responses.delete(msg.id);
+      }
+    }
+  });
+
+  let rpcId = 1;
+  const rpc = (method, params = {}) =>
+    new Promise((resolve) => {
+      const id = rpcId++;
+      responses.set(id, resolve);
+      clientToServer.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+    });
+
+  t.after(async () => {
+    await macBridge.cursorControl({ action: "clear_all" }).catch(() => {});
+    await mcp.shutdown();
+  });
+
+  // 1. Item 2(d): SERVER_INSTRUCTIONS byte budget, 17-tool annotations, zero badge props, single key prop, ext-tab-42 docs, 9-kind batch_execute enum
+  const initRes = await rpc("initialize", { protocolVersion: "2024-11-05" });
+  const instructions = initRes.result?.instructions || "";
+  assert.ok(instructions.length > 100);
+  assert.ok(
+    Buffer.byteLength(instructions, "utf8") <= 3800,
+    `SERVER_INSTRUCTIONS exceeded 3800 UTF-8 bytes (${Buffer.byteLength(instructions, "utf8")})`,
+  );
+
+  const listRes = await rpc("tools/list", {});
+  const tools = listRes.result?.tools || [];
+  assert.equal(tools.length, 17);
+  for (const tool of tools) {
+    assert.ok(tool.annotations, `Tool '${tool.name}' missing annotations`);
+    for (const flag of ["readOnlyHint", "destructiveHint", "idempotentHint"]) {
+      assert.equal(typeof tool.annotations[flag], "boolean", `Tool '${tool.name}' annotation '${flag}' must be boolean`);
+    }
+    if (["get_state", "list_apps", "list_windows", "get_window_state", "browser_list", "browser_tab_state"].includes(tool.name)) {
+      assert.equal(tool.annotations.readOnlyHint, true, `Read tool '${tool.name}' must have readOnlyHint=true`);
+    }
+    assert.equal(
+      "badge" in (tool.inputSchema?.properties || {}),
+      false,
+      `Tool '${tool.name}' must not expose suppressed 'badge' property in inputSchema`,
+    );
+  }
+
+  const bta = tools.find((tool) => tool.name === "browser_tab_action");
+  const bts = tools.find((tool) => tool.name === "browser_tab_state");
+  const bm = tools.find((tool) => tool.name === "browser_manage");
+  assert.equal("key" in (bta?.inputSchema?.properties || {}), true, "browser_tab_action must keep single 'key' property");
+  assert.equal("keys" in (bta?.inputSchema?.properties || {}), false, "browser_tab_action must not expose duplicate 'keys' property");
+  for (const tabTool of [bta, bts, bm]) {
+    assert.ok(
+      JSON.stringify(tabTool).includes("ext-tab-42"),
+      `Tool '${tabTool?.name}' must document 'ext-tab-42' tab_id example`,
+    );
+  }
+
+  const batchTool = tools.find((tool) => tool.name === "batch_execute");
+  assert.deepEqual(
+    batchTool?.inputSchema?.properties?.steps?.items?.properties?.kind?.enum,
+    [
+      "window_action",
+      "get_window_state",
+      "manage_windows",
+      "launch_app",
+      "browser_open_tab",
+      "browser_tab_state",
+      "browser_tab_action",
+      "browser_manage",
+      "cursor_control",
+    ],
+  );
+
+  // 2. Item 2(b): resolveViewportScrollAnchor centers wheel events at viewportWidth/2, viewportHeight/2 when cursor hidden
+  const scrollRes = await rpc("tools/call", {
+    name: "browser_tab_action",
+    arguments: { tab_id: tabCtrl.id, action: "scroll", direction: "down", pages: 1, show_cursor: false },
+  });
+  assert.ok(!scrollRes.result.isError, JSON.stringify(scrollRes.result));
+  assert.deepEqual(mockDom.mouseWheels[0], { x: 800, y: 500, deltaX: 0, deltaY: 520 });
+
+  // 3. Item 2(e): Take Over button in browser cursor overlay emits __AG_CUA_TAKEOVER__ console signal & window.__agCuaControl callback
+  const infos = [];
+  const controls = [];
+  const takeoverElements = new Map();
+  const makeMiniEl = (tag) => {
+    const classSet = new Set();
+    const listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      id: "",
+      style: { cssText: "", display: "", opacity: "", transform: "" },
+      children: [],
+      childNodes: [],
+      shadowRoot: null,
+      isConnected: true,
+      attributes: new Map(),
+      classList: {
+        add: (...c) => c.forEach((k) => classSet.add(k)),
+        remove: (...c) => c.forEach((k) => classSet.delete(k)),
+        contains: (k) => classSet.has(k),
+      },
+      set className(v) {
+        classSet.clear();
+        String(v || "").split(/\s+/).filter(Boolean).forEach((k) => classSet.add(k));
+      },
+      get className() {
+        return [...classSet].join(" ");
+      },
+      setAttribute(k, v) {
+        this.attributes.set(k, String(v));
+        if (k === "id") {
+          this.id = String(v);
+          takeoverElements.set(this.id, this);
+        } else if (k === "class") {
+          this.className = String(v);
+        }
+      },
+      getAttribute: (k) => node.attributes.get(k) ?? null,
+      appendChild(ch) {
+        node.children.push(ch);
+        node.childNodes.push(ch);
+        if (ch.id) takeoverElements.set(ch.id, ch);
+        return ch;
+      },
+      attachShadow() {
+        const sr = makeMiniEl("shadow-root");
+        node.shadowRoot = sr;
+        return sr;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      click() {
+        const ev = { preventDefault() {}, stopPropagation() {} };
+        for (const fn of listeners.get("click") || []) fn(ev);
+        if (typeof node.onclick === "function") node.onclick(ev);
+      },
+      querySelector(sel) {
+        for (const c of node.children) {
+          if (sel.startsWith(".") && c.classList.contains(sel.slice(1))) return c;
+          const nested = c.querySelector?.(sel);
+          if (nested) return nested;
+        }
+        return null;
+      },
+    };
+    return node;
+  };
+  const overlayVm = vm.createContext({
+    window: null,
+    document: {
+      documentElement: makeMiniEl("html"),
+      createElement: (t) => makeMiniEl(t),
+      createElementNS: (_ns, t) => makeMiniEl(t),
+      getElementById: (id) => takeoverElements.get(id) ?? null,
+    },
+    console: { info: (...a) => infos.push(a.join(" ")) },
+    __agCuaControl: (msg) => controls.push(JSON.parse(msg)),
+    performance: { now: () => 1000 },
+    innerWidth: 1280,
+    innerHeight: 800,
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  overlayVm.window = overlayVm;
+  vm.runInContext(
+    buildBrowserCursorOverlayExpr({ x: 100, y: 120, instant: true, sessionChrome: true }),
+    overlayVm,
+  );
+  const takeoverBtn = takeoverElements.get("__ag_cua_cursor_host__").shadowRoot.querySelector(".ag-takeover-btn");
+  assert.ok(takeoverBtn, "Expected .ag-takeover-btn in browser cursor ShadowRoot");
+  takeoverBtn.click();
+  assert.ok(infos.includes("__AG_CUA_TAKEOVER__"), "Take Over click must emit console.info('__AG_CUA_TAKEOVER__')");
+  assert.equal(controls[0]?.action, "take_over");
+
+  // 4. Item 2(f): Active CAPTCHA blocks automated click / type_text / paste until resolved, while get_state remains allowed
+  mockDom.url = "https://protected.example.test/challenge";
+  mockDom.title = "Just a moment...";
+  mockDom.captchaSignals = ["turnstile:iframe"];
+
+  const captchaStateRes = await rpc("tools/call", {
+    name: "browser_tab_state",
+    arguments: { tab_id: tabCtrl.id, disable_diffing: true },
+  });
+  assert.ok(!captchaStateRes.result.isError, JSON.stringify(captchaStateRes.result));
+  assert.match(captchaStateRes.result.content[0].text, /\[HANDOFF REQUIRED: Anti-bot\/CAPTCHA challenge detected/);
+
+  const blockedClick = await rpc("tools/call", {
+    name: "browser_tab_action",
+    arguments: { tab_id: tabCtrl.id, action: "click", x: 200, y: 200 },
+  });
+  assert.equal(blockedClick.result.isError, true);
+  assert.match(blockedClick.result.content[0].text, /HANDOFF REQUIRED/);
+
+  const blockedType = await rpc("tools/call", {
+    name: "browser_tab_action",
+    arguments: { tab_id: tabCtrl.id, action: "type_text", text: "bypass" },
+  });
+  assert.equal(blockedType.result.isError, true);
+  assert.match(blockedType.result.content[0].text, /HANDOFF REQUIRED/);
+
+  const blockedPaste = await rpc("tools/call", {
+    name: "browser_tab_action",
+    arguments: { tab_id: tabCtrl.id, action: "paste", text: "bypass" },
+  });
+  assert.equal(blockedPaste.result.isError, true);
+  assert.match(blockedPaste.result.content[0].text, /HANDOFF REQUIRED/);
+
+  assert.equal(mockDom.mousePresses, 0, "Blocked CAPTCHA interactions must not dispatch CDP mousePressed");
+  assert.equal(mockDom.insertedTexts, 0, "Blocked CAPTCHA interactions must not dispatch CDP Input.insertText");
+});

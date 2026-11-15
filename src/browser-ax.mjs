@@ -139,6 +139,7 @@ export const BUILD_AX_SNAPSHOT_EXPR = (maxElements = 600) => `(() => {
   const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
   const vh = window.innerHeight || document.documentElement.clientHeight || 800;
   const captchaSignalSet = new Set();
+  const visitedDocs = new Set([document]);
 
   function detectCaptchaInDoc(doc) {
     if (!doc || typeof doc.querySelector !== "function") return;
@@ -167,7 +168,7 @@ export const BUILD_AX_SNAPSHOT_EXPR = (maxElements = 600) => `(() => {
   detectCaptchaInDoc(document);
 
   function walk(node, depth, offsetX = 0, offsetY = 0) {
-    if (nextIdx > MAX || !node || node.nodeType !== Node.ELEMENT_NODE) return;
+    if (nextIdx > MAX || depth > 24 || !node || node.nodeType !== Node.ELEMENT_NODE) return;
     if (node.id === "__ag_cua_cursor_host__" || node.hasAttribute?.("data-ag-cua-ignore")) return;
     const tag = node.tagName;
     if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE" || tag === "SVG" && !node.getAttribute("aria-label")) {
@@ -273,17 +274,22 @@ export const BUILD_AX_SNAPSHOT_EXPR = (maxElements = 600) => `(() => {
       if (nextIdx > MAX) break;
       walk(child, nextDepth, offsetX, offsetY);
     }
-    if (tag === "IFRAME") {
+    if (tag === "IFRAME" || tag === "FRAME") {
       try {
         const srcAttr = String(node.getAttribute("src") || "").toLowerCase();
         if (srcAttr.includes("challenges.cloudflare.com")) captchaSignalSet.add("cloudflare-turnstile");
         if (srcAttr.includes("recaptcha")) captchaSignalSet.add("recaptcha");
         if (srcAttr.includes("hcaptcha.com")) captchaSignalSet.add("hcaptcha");
-        if (node.contentDocument?.body) {
-          detectCaptchaInDoc(node.contentDocument);
-          const childOffsetX = offsetX + rect.left + (node.clientLeft || 0);
-          const childOffsetY = offsetY + rect.top + (node.clientTop || 0);
-          walk(node.contentDocument.body, nextDepth + 1, childOffsetX, childOffsetY);
+        const frameDoc = node.contentDocument;
+        if (frameDoc && !visitedDocs.has(frameDoc)) {
+          visitedDocs.add(frameDoc);
+          detectCaptchaInDoc(frameDoc);
+          const childRoot = frameDoc.body || frameDoc.documentElement;
+          if (childRoot) {
+            const childOffsetX = offsetX + rect.left + (node.clientLeft || 0);
+            const childOffsetY = offsetY + rect.top + (node.clientTop || 0);
+            walk(childRoot, nextDepth + 1, childOffsetX, childOffsetY);
+          }
         }
       } catch {}
     }
@@ -328,19 +334,79 @@ const QUERY_SMART_FN_SOURCE = `
     };
   }
 
-  function queryAcrossSameOriginFrames(fn) {
-    const rootMatch = fn(document);
-    if (rootMatch) return rootMatch;
-    const iframes = document.querySelectorAll("iframe");
-    for (const ifr of iframes) {
+  function collectSearchRoots(startRoot = document, maxDepth = 12) {
+    const roots = [];
+    const visited = new Set();
+    const queue = [{ root: startRoot, depth: 0 }];
+    while (queue.length > 0) {
+      const { root, depth } = queue.shift();
+      if (!root || visited.has(root) || depth > maxDepth) continue;
+      visited.add(root);
+      roots.push(root);
+      let elements = [];
       try {
-        if (ifr.contentDocument) {
-          const m = fn(ifr.contentDocument);
-          if (m) return m;
+        if (typeof root.querySelectorAll === "function") {
+          elements = Array.from(root.querySelectorAll("*"));
+        } else {
+          const stack = root.body ? [root.body] : root.documentElement ? [root.documentElement] : Array.from(root.children || []);
+          while (stack.length > 0) {
+            const cur = stack.shift();
+            if (!cur) continue;
+            elements.push(cur);
+            if (cur.children?.length) {
+              for (const ch of cur.children) stack.push(ch);
+            }
+          }
         }
+      } catch {}
+      for (const el of elements) {
+        if (!el || el.id === "__ag_cua_cursor_host__" || el.hasAttribute?.("data-ag-cua-ignore")) continue;
+        if (el.shadowRoot && !visited.has(el.shadowRoot)) {
+          queue.push({ root: el.shadowRoot, depth: depth + 1 });
+        }
+        const tag = String(el.tagName || "").toUpperCase();
+        if (tag === "IFRAME" || tag === "FRAME") {
+          try {
+            const childDoc = el.contentDocument;
+            if (childDoc && !visited.has(childDoc)) {
+              queue.push({ root: childDoc, depth: depth + 1 });
+            }
+          } catch {}
+        }
+      }
+    }
+    return roots;
+  }
+
+  function queryAcrossSameOriginFrames(fn, startRoot = document) {
+    const roots = collectSearchRoots(startRoot);
+    for (const root of roots) {
+      try {
+        const m = fn(root);
+        if (m) return m;
       } catch {}
     }
     return null;
+  }
+
+  function queryAllAcrossSameOriginFrames(fn, startRoot = document) {
+    const out = [];
+    const seen = new Set();
+    const roots = collectSearchRoots(startRoot);
+    for (const root of roots) {
+      try {
+        const res = fn(root);
+        if (!res) continue;
+        const arr = Array.isArray(res) ? res : Array.from(res);
+        for (const item of arr) {
+          if (item && !seen.has(item)) {
+            seen.add(item);
+            out.push(item);
+          }
+        }
+      } catch {}
+    }
+    return out;
   }
 
   function resolveTargetElement(spec) {
@@ -658,13 +724,170 @@ export function buildPasteExpr(targetSpec, text, format = "text") {
         .replace(/&#39;/gi, "'");
     }
 
-    const plainFallback = format === "html" ? htmlToPlainTextSafe(text) : text;
+    function escapeHtmlSafe(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function sanitizeHrefSafe(rawHref) {
+      const cleaned = String(rawHref ?? "").trim();
+      if (!cleaned) return "";
+      if (/^(?:https?:|mailto:|\\/|#|\\.\\.?\\/)/i.test(cleaned)) {
+        return cleaned;
+      }
+      return "";
+    }
+
+    function formatMarkdownInlineSafe(raw) {
+      const codeSpans = [];
+      const withTokens = String(raw ?? "").replace(/\`([^\`]+)\`/g, (_, code) => {
+        const idx = codeSpans.length;
+        codeSpans.push("<code>" + escapeHtmlSafe(code) + "</code>");
+        return "\\uE000CODE" + idx + "\\uE000";
+      });
+      let escaped = escapeHtmlSafe(withTokens);
+      escaped = escaped.replace(/\\[([^\\]]+)\\]\\(([^)\\s]+)\\)/g, (_, label, href) => {
+        const safeUrl = sanitizeHrefSafe(href);
+        if (!safeUrl) return label;
+        return '<a href="' + escapeHtmlSafe(safeUrl) + '">' + label + "</a>";
+      });
+      escaped = escaped
+        .replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>")
+        .replace(/__([^_]+)__/g, "<strong>$1</strong>")
+        .replace(/(^|[^*])\\*([^*]+)\\*(?!\\*)/g, "$1<em>$2</em>")
+        .replace(/(^|[^\\w])_([^_]+)_(?![\\w])/g, "$1<em>$2</em>")
+        .replace(/~~([^~]+)~~/g, "<del>$1</del>");
+      return escaped.replace(/\\uE000CODE(\\d+)\\uE000/g, (_, idxStr) => codeSpans[Number(idxStr)] || "");
+    }
+
+    function markdownToHtmlSafe(md) {
+      const lines = String(md ?? "").replace(/\\r\\n?/g, "\\n").split("\\n");
+      const out = [];
+      let inCode = false;
+      let codeLines = [];
+      let listTag = null;
+      let paraLines = [];
+
+      const flushPara = () => {
+        if (paraLines.length > 0) {
+          out.push("<p>" + paraLines.map(formatMarkdownInlineSafe).join("<br>") + "</p>");
+          paraLines = [];
+        }
+      };
+      const flushList = () => {
+        if (listTag) {
+          out.push("</" + listTag + ">");
+          listTag = null;
+        }
+      };
+
+      for (const line of lines) {
+        if (/^\\s*\`\`\`/.test(line)) {
+          flushPara();
+          flushList();
+          if (!inCode) {
+            inCode = true;
+            codeLines = [];
+          } else {
+            out.push("<pre><code>" + escapeHtmlSafe(codeLines.join("\\n")) + "</code></pre>");
+            inCode = false;
+            codeLines = [];
+          }
+          continue;
+        }
+        if (inCode) {
+          codeLines.push(line);
+          continue;
+        }
+        if (!line.trim()) {
+          flushPara();
+          flushList();
+          continue;
+        }
+        const hMatch = /^(#{1,6})\\s+(.+)$/.exec(line);
+        if (hMatch) {
+          flushPara();
+          flushList();
+          const lvl = hMatch[1].length;
+          out.push("<h" + lvl + ">" + formatMarkdownInlineSafe(hMatch[2].trim()) + "</h" + lvl + ">");
+          continue;
+        }
+        if (/^\\s*(?:---|\\*\\*\\*|___)\\s*$/.test(line)) {
+          flushPara();
+          flushList();
+          out.push("<hr>");
+          continue;
+        }
+        const bqMatch = /^\\s*>\\s?(.*)$/.exec(line);
+        if (bqMatch) {
+          flushPara();
+          flushList();
+          out.push("<blockquote>" + formatMarkdownInlineSafe(bqMatch[1]) + "</blockquote>");
+          continue;
+        }
+        const ulMatch = /^\\s*[-*+]\\s+(.+)$/.exec(line);
+        if (ulMatch) {
+          flushPara();
+          if (listTag !== "ul") {
+            flushList();
+            listTag = "ul";
+            out.push("<ul>");
+          }
+          out.push("<li>" + formatMarkdownInlineSafe(ulMatch[1]) + "</li>");
+          continue;
+        }
+        const olMatch = /^\\s*\\d+\\.\\s+(.+)$/.exec(line);
+        if (olMatch) {
+          flushPara();
+          if (listTag !== "ol") {
+            flushList();
+            listTag = "ol";
+            out.push("<ol>");
+          }
+          out.push("<li>" + formatMarkdownInlineSafe(olMatch[1]) + "</li>");
+          continue;
+        }
+        flushList();
+        paraLines.push(line);
+      }
+      if (inCode) {
+        out.push("<pre><code>" + escapeHtmlSafe(codeLines.join("\\n")) + "</code></pre>");
+      }
+      flushPara();
+      flushList();
+      return out.join("");
+    }
+
+    function mdToPlainTextSafe(md) {
+      return String(md ?? "")
+        .replace(/\\r\\n?/g, "\\n")
+        .replace(/\`\`\`[a-zA-Z0-9_-]*\\n?/g, "")
+        .replace(/^\\s*#{1,6}\\s+/gm, "")
+        .replace(/^\\s*>\\s?/gm, "")
+        .replace(/\\[([^\\]]+)\\]\\(([^)]+)\\)/g, "$1")
+        .replace(/(\\*\\*|__|~~|\`)/g, "")
+        .replace(/(^|\\s)\\*([^*\\n]+)\\*(?=\\s|$)/g, "$1$2");
+    }
+
+    const normalizedFormat = format === "markdown" ? "md" : format;
+    const isRichFormat = normalizedFormat === "html" || normalizedFormat === "md";
+    const htmlPayload = normalizedFormat === "md" ? markdownToHtmlSafe(text) : text;
+    const plainFallback =
+      normalizedFormat === "html"
+        ? htmlToPlainTextSafe(text)
+        : normalizedFormat === "md"
+          ? mdToPlainTextSafe(text)
+          : text;
     let notCancelled = true;
     if (typeof DataTransfer === "function" && typeof ClipboardEvent === "function") {
       try {
         const dt = new DataTransfer();
-        if (format === "html") {
-          try { dt.setData("text/html", text); } catch {}
+        if (isRichFormat) {
+          try { dt.setData("text/html", htmlPayload); } catch {}
           dt.setData("text/plain", plainFallback);
         } else {
           dt.setData("text/plain", text);
@@ -682,9 +905,12 @@ export function buildPasteExpr(targetSpec, text, format = "text") {
       const ownerDoc = el.ownerDocument || document;
       const ownerWin = ownerDoc.defaultView || window;
       if (el.isContentEditable) {
-        if (format === "html") {
+        if (isRichFormat) {
           try {
-            ownerDoc.execCommand("insertHTML", false, text);
+            const inserted = ownerDoc.execCommand("insertHTML", false, htmlPayload);
+            if (inserted === false) {
+              ownerDoc.execCommand("insertText", false, plainFallback);
+            }
           } catch {
             ownerDoc.execCommand("insertText", false, plainFallback);
           }
@@ -692,7 +918,7 @@ export function buildPasteExpr(targetSpec, text, format = "text") {
           ownerDoc.execCommand("insertText", false, text);
         }
       } else if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
-        const insertStr = format === "html" ? plainFallback : text;
+        const insertStr = isRichFormat ? plainFallback : text;
         const start = typeof el.selectionStart === "number" ? el.selectionStart : el.value.length;
         const end = typeof el.selectionEnd === "number" ? el.selectionEnd : el.value.length;
         const nextVal = el.value.slice(0, start) + insertStr + el.value.slice(end);
@@ -1679,6 +1905,11 @@ export function buildBrowserCursorOverlayExpr(spec = {}) {
             window.__agCuaControl(JSON.stringify({ action: "take_over", ts: Date.now() }));
           } catch {}
         }
+        if (typeof console !== "undefined" && typeof console.info === "function") {
+          try {
+            console.info("__AG_CUA_TAKEOVER__");
+          } catch {}
+        }
       };
       if (typeof takeoverBtn.addEventListener === "function") {
         takeoverBtn.addEventListener("click", onTakeOverClick);
@@ -2417,6 +2648,478 @@ export function buildGetBrowserCursorStateExpr() {
       badge: null,
       showBadge: false,
       highlightedRect: ctrl.highlightedRect ?? null
+    };
+  })()`;
+}
+
+/**
+ * Evaluate a composable Playwright-compatible locator pipeline across open Shadow DOM and same-origin frames.
+ */
+export function buildLocatorPipelineExpr(steps = [], opSpec = { op: "count" }) {
+  const payload = JSON.stringify({
+    steps: Array.isArray(steps) ? steps : [],
+    opSpec: opSpec || { op: "count" },
+  });
+  return `(() => {
+    const { steps, opSpec } = ${payload};
+    ${QUERY_SMART_FN_SOURCE}
+
+    function normStr(s) {
+      return String(s ?? "").replace(/\\s+/g, " ").trim();
+    }
+
+    function matchStr(candidate, expected, exact) {
+      if (expected == null || expected === "") return true;
+      const a = normStr(candidate);
+      const b = normStr(expected);
+      if (exact) return a === b;
+      return a.toLowerCase().includes(b.toLowerCase());
+    }
+
+    function computeRole(el) {
+      if (!el || el.nodeType !== 1) return "";
+      const explicit = el.getAttribute?.("role")?.trim().toLowerCase();
+      if (explicit) return explicit;
+      const tag = String(el.tagName || "").toUpperCase();
+      if (tag === "BUTTON") return "button";
+      if (tag === "A" && el.hasAttribute?.("href")) return "link";
+      if (tag === "SELECT") return "combobox";
+      if (tag === "TEXTAREA") return "textbox";
+      if (tag === "OPTION") return "option";
+      if (tag === "IMG") return "img";
+      if (tag === "NAV") return "navigation";
+      if (tag === "MAIN") return "main";
+      if (tag === "DIALOG") return "dialog";
+      if (tag === "LI") return "listitem";
+      if (/^H[1-6]$/.test(tag)) return "heading";
+      if (tag === "INPUT") {
+        const t = String(el.getAttribute?.("type") || "text").toLowerCase();
+        if (t === "checkbox") return "checkbox";
+        if (t === "radio") return "radio";
+        if (t === "button" || t === "submit" || t === "reset") return "button";
+        return "textbox";
+      }
+      if (el.isContentEditable) return "textbox";
+      return "";
+    }
+
+    function computeAccName(el) {
+      if (!el || el.nodeType !== 1) return "";
+      const aria = el.getAttribute?.("aria-label");
+      if (aria && aria.trim()) return normStr(aria);
+      const doc = el.ownerDocument || document;
+      const labelledBy = el.getAttribute?.("aria-labelledby");
+      if (labelledBy && doc.getElementById) {
+        const parts = labelledBy.trim().split(/\\s+/).map((id) => doc.getElementById(id)?.innerText || doc.getElementById(id)?.textContent || "").filter(Boolean);
+        if (parts.length > 0) return normStr(parts.join(" "));
+      }
+      const tag = String(el.tagName || "").toUpperCase();
+      if ((tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") && el.id && doc.querySelectorAll) {
+        try {
+          const labels = doc.querySelectorAll(\`label[for="\${CSS.escape(el.id)}"]\`);
+          const txt = Array.from(labels).map((l) => l.innerText || l.textContent || "").join(" ");
+          if (txt.trim()) return normStr(txt);
+        } catch {}
+      }
+      if (typeof el.closest === "function") {
+        const wrappingLabel = el.closest("label");
+        if (wrappingLabel) {
+          const txt = wrappingLabel.innerText || wrappingLabel.textContent || "";
+          if (txt.trim()) return normStr(txt);
+        }
+      }
+      if (tag === "INPUT" && ["button", "submit", "reset"].includes(String(el.type || "").toLowerCase())) {
+        if (el.value) return normStr(el.value);
+      }
+      if (tag === "IMG") {
+        return normStr(el.getAttribute?.("alt") || el.getAttribute?.("title") || "");
+      }
+      return normStr(el.innerText || el.textContent || el.getAttribute?.("placeholder") || el.getAttribute?.("title") || "");
+    }
+
+    function isIgnoredCuaEl(el) {
+      return !el || el.id === "__ag_cua_cursor_host__" || Boolean(el.closest?.("[data-ag-cua-ignore]"));
+    }
+
+    function collectSubtreeRoots(container) {
+      if (!container) return [];
+      if (container === document || container.nodeType === 9 || container.nodeType === 11) {
+        return collectSearchRoots(container);
+      }
+      const roots = [container];
+      if (container.shadowRoot) {
+        for (const r of collectSearchRoots(container.shadowRoot)) roots.push(r);
+      }
+      try {
+        for (const el of container.querySelectorAll?.("*") || []) {
+          if (isIgnoredCuaEl(el)) continue;
+          if (el.shadowRoot) {
+            for (const r of collectSearchRoots(el.shadowRoot)) roots.push(r);
+          }
+          const tag = String(el.tagName || "").toUpperCase();
+          if ((tag === "IFRAME" || tag === "FRAME") && el.contentDocument) {
+            for (const r of collectSearchRoots(el.contentDocument)) roots.push(r);
+          }
+        }
+      } catch {}
+      return roots;
+    }
+
+    function findCandidatesInScopes(scopes, step) {
+      const raw = [];
+      const seen = new Set();
+      const pushUnique = (el) => {
+        if (!el || isIgnoredCuaEl(el) || seen.has(el)) return;
+        seen.add(el);
+        raw.push(el);
+      };
+
+      const allRoots = [];
+      const seenRoots = new Set();
+      for (const s of scopes) {
+        for (const r of collectSubtreeRoots(s)) {
+          if (r && !seenRoots.has(r)) {
+            seenRoots.add(r);
+            allRoots.push(r);
+          }
+        }
+      }
+
+      for (const root of allRoots) {
+        if (step.kind === "css") {
+          try {
+            if (root.matches && root !== document && root.nodeType === 1 && root.matches(step.selector)) {
+              pushUnique(root);
+            }
+          } catch {}
+          try {
+            for (const el of root.querySelectorAll?.(step.selector) || []) pushUnique(el);
+          } catch (err) {
+            return { error: \`Invalid selector "\${step.selector}": \${err?.message || err}\`, items: [] };
+          }
+        } else if (step.kind === "frame") {
+          const iframes = [];
+          try {
+            for (const el of root.querySelectorAll?.(step.selector) || []) iframes.push(el);
+          } catch (err) {
+            return { error: \`Invalid frame selector "\${step.selector}": \${err?.message || err}\`, items: [] };
+          }
+          for (const ifr of iframes) {
+            try {
+              if (ifr.contentDocument) pushUnique(ifr.contentDocument);
+            } catch {}
+          }
+        } else if (step.kind === "testid") {
+          const exact = step.exact !== false;
+          for (const el of root.querySelectorAll?.("[data-testid]") || []) {
+            if (matchStr(el.getAttribute("data-testid"), step.testId, exact)) pushUnique(el);
+          }
+        } else if (step.kind === "placeholder") {
+          for (const el of root.querySelectorAll?.("[placeholder]") || []) {
+            if (matchStr(el.getAttribute("placeholder"), step.text, Boolean(step.exact))) pushUnique(el);
+          }
+        } else if (step.kind === "role") {
+          const wantRole = String(step.role || "").trim().toLowerCase();
+          for (const el of root.querySelectorAll?.("*") || []) {
+            if (isIgnoredCuaEl(el)) continue;
+            if (computeRole(el) !== wantRole) continue;
+            if (step.name != null && step.name !== "" && !matchStr(computeAccName(el), step.name, Boolean(step.exact))) {
+              continue;
+            }
+            pushUnique(el);
+          }
+        } else if (step.kind === "label") {
+          const doc = root.ownerDocument || (root.nodeType === 9 ? root : document);
+          for (const lbl of root.querySelectorAll?.("label") || []) {
+            if (!matchStr(lbl.innerText || lbl.textContent || "", step.text, Boolean(step.exact))) continue;
+            const forId = lbl.getAttribute?.("for");
+            if (forId && doc.getElementById) {
+              const target = doc.getElementById(forId);
+              if (target) pushUnique(target);
+            }
+            const nested = lbl.querySelector?.("input,textarea,select,[contenteditable]");
+            if (nested) pushUnique(nested);
+          }
+          for (const el of root.querySelectorAll?.("input,textarea,select,button,[role],[contenteditable]") || []) {
+            const aria = el.getAttribute?.("aria-label") || "";
+            if (aria && matchStr(aria, step.text, Boolean(step.exact))) {
+              pushUnique(el);
+              continue;
+            }
+            const lby = el.getAttribute?.("aria-labelledby");
+            if (lby && doc.getElementById) {
+              const txt = lby.trim().split(/\\s+/).map((id) => doc.getElementById(id)?.innerText || doc.getElementById(id)?.textContent || "").join(" ");
+              if (txt && matchStr(txt, step.text, Boolean(step.exact))) pushUnique(el);
+            }
+          }
+        } else if (step.kind === "text") {
+          const matchedHere = [];
+          for (const el of root.querySelectorAll?.("*") || []) {
+            if (isIgnoredCuaEl(el)) continue;
+            const tag = String(el.tagName || "").toUpperCase();
+            if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT") continue;
+            const txt = el.innerText || el.textContent || el.value || "";
+            if (matchStr(txt, step.text, Boolean(step.exact))) {
+              matchedHere.push(el);
+            }
+          }
+          const matchedSet = new Set(matchedHere);
+          for (const el of matchedHere) {
+            let hasMatchingChild = false;
+            for (const ch of el.children || []) {
+              if (matchedSet.has(ch)) {
+                hasMatchingChild = true;
+                break;
+              }
+            }
+            if (!hasMatchingChild) pushUnique(el);
+          }
+        }
+      }
+      return { error: null, items: raw };
+    }
+
+    let current = [document];
+    for (const step of steps) {
+      if (step.kind === "first") {
+        current = current.length > 0 ? [current[0]] : [];
+      } else if (step.kind === "last") {
+        current = current.length > 0 ? [current[current.length - 1]] : [];
+      } else if (step.kind === "nth") {
+        const idx = Number(step.index);
+        const norm = idx < 0 ? current.length + idx : idx;
+        current = norm >= 0 && norm < current.length ? [current[norm]] : [];
+      } else if (step.kind === "filter") {
+        current = current.filter((el) => {
+          const txt = normStr(el.innerText || el.textContent || el.value || "");
+          if (step.hasText && !matchStr(txt, step.hasText, Boolean(step.exact))) return false;
+          if (step.hasNotText && matchStr(txt, step.hasNotText, Boolean(step.exact))) return false;
+          return true;
+        });
+      } else {
+        const res = findCandidatesInScopes(current, step);
+        if (res.error) return { ok: false, error: res.error };
+        current = res.items;
+        if (step.kind === "frame" && current.length === 0) {
+          return { ok: false, error: \`No same-origin frame matched selector "\${step.selector}" (or frame is cross-origin)\`, crossOriginOrMissingFrame: true };
+        }
+      }
+    }
+
+    function isElVisible(el) {
+      if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+      const win = el.ownerDocument?.defaultView || window;
+      try {
+        const st = win.getComputedStyle(el);
+        if (st && (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0)) {
+          return false;
+        }
+      } catch {}
+      const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1 };
+      return r.width > 0 && r.height > 0;
+    }
+
+    const op = opSpec?.op || "count";
+    if (op === "count") {
+      return { ok: true, count: current.length };
+    }
+    if (op === "checkWait") {
+      const state = opSpec.state || "visible";
+      const attached = current.length > 0;
+      const anyVisible = current.some(isElVisible);
+      const satisfied =
+        state === "attached" ? attached
+          : state === "detached" ? !attached
+          : state === "hidden" ? !anyVisible
+          : anyVisible;
+      return { ok: true, satisfied, count: current.length, visible: anyVisible };
+    }
+    if (op === "isVisible") {
+      return { ok: true, visible: current.length > 0 ? isElVisible(current[0]) : false };
+    }
+
+    if (current.length === 0) {
+      return { ok: false, error: \`Locator resolved to 0 elements.\` };
+    }
+    const el = current[0];
+    if (op === "textContent") {
+      return { ok: true, value: el.textContent ?? "" };
+    }
+    if (op === "innerText") {
+      return { ok: true, value: el.innerText ?? el.textContent ?? "" };
+    }
+    if (op === "getAttribute") {
+      return { ok: true, value: el.getAttribute?.(opSpec.name) ?? null };
+    }
+    if (op === "inputValue") {
+      return { ok: true, value: String(el.value ?? "") };
+    }
+    if (op === "isChecked") {
+      return { ok: true, checked: Boolean(el.checked || el.getAttribute?.("aria-checked") === "true") };
+    }
+
+    if (typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+    }
+    if (opSpec.focus && typeof el.focus === "function") {
+      el.focus({ preventScroll: true });
+    }
+    if (opSpec.storeTempId != null) {
+      window.__agCuaMap = window.__agCuaMap || new Map();
+      window.__agCuaMap.set(opSpec.storeTempId, el);
+    }
+    const r = getTopLevelRect(el);
+    const geom = {
+      ok: true,
+      x: r.left + r.width / 2,
+      y: r.top + r.height / 2,
+      width: r.width,
+      height: r.height,
+      rect: { x: r.left, y: r.top, width: r.width, height: r.height },
+      visible: isElVisible(el),
+      tag: String(el.tagName || "").toLowerCase(),
+      role: computeRole(el),
+      name: computeAccName(el),
+      isInput: ["INPUT", "TEXTAREA", "SELECT"].includes(String(el.tagName || "").toUpperCase()) || Boolean(el.isContentEditable),
+    };
+
+    if (op === "prepare") {
+      return geom;
+    }
+
+    if (op === "selectOption") {
+      if (String(el.tagName || "").toUpperCase() !== "SELECT") {
+        return { ok: false, error: \`selectOption requires a <select> element, got <\${geom.tag}>\` };
+      }
+      const rawVals = Array.isArray(opSpec.values) ? opSpec.values : [opSpec.values];
+      const opts = Array.from(el.options || []);
+      const isMatch = (opt, idx) => {
+        const optText = String(opt.text ?? opt.textContent ?? "").trim();
+        const optIdx = opt.index != null ? Number(opt.index) : idx;
+        for (const v of rawVals) {
+          if (v && typeof v === "object") {
+            if (v.value != null && opt.value === String(v.value)) return true;
+            if (v.label != null && optText === String(v.label)) return true;
+            if (v.index != null && optIdx === Number(v.index)) return true;
+          } else if (opt.value === String(v) || optText === String(v)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      const matchedFlags = opts.map((opt, idx) => isMatch(opt, idx));
+      const selectedValues = [];
+      let pickedSingle = false;
+      for (let i = 0; i < opts.length; i++) {
+        const opt = opts[i];
+        const match = matchedFlags[i];
+        if (el.multiple) {
+          opt.selected = match;
+        } else {
+          const selectThis = match && !pickedSingle;
+          opt.selected = selectThis;
+          if (selectThis) pickedSingle = true;
+        }
+        if (opt.selected) selectedValues.push(opt.value);
+      }
+      if (!el.multiple && selectedValues.length > 0) {
+        try {
+          el.value = selectedValues[0];
+        } catch {}
+      }
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return { ...geom, selectedValues };
+    }
+
+    if (op === "setChecked") {
+      const targetChecked = Boolean(opSpec.checked);
+      const currentChecked = Boolean(el.checked || el.getAttribute?.("aria-checked") === "true");
+      return { ...geom, needsClick: currentChecked !== targetChecked, checked: currentChecked };
+    }
+
+    return geom;
+  })()`;
+}
+
+/**
+ * Generate JS expression to extract a structured, bounded DOM snapshot across open Shadow DOM and same-origin frames.
+ */
+export function buildDomSnapshotExpr(opts = {}) {
+  const payload = JSON.stringify({
+    maxDepth: Math.max(1, Math.min(20, Number(opts.maxDepth) || 6)),
+    maxNodes: Math.max(10, Math.min(1000, Number(opts.maxNodes) || 250)),
+    maxTextChars: Math.max(200, Math.min(20000, Number(opts.maxTextChars) || 4000)),
+  });
+  return `(() => {
+    const { maxDepth, maxNodes, maxTextChars } = ${payload};
+    let nodesVisited = 0;
+    const visitedDocs = new Set([document]);
+
+    function walkDom(node, depth) {
+      if (!node || depth > maxDepth || nodesVisited >= maxNodes) return null;
+      if (node.id === "__ag_cua_cursor_host__" || node.hasAttribute?.("data-ag-cua-ignore")) return null;
+      const tag = String(node.tagName || "").toLowerCase();
+      if (!tag || tag === "script" || tag === "style" || tag === "noscript") return null;
+      nodesVisited += 1;
+      const entry = { tag };
+      if (node.id) entry.id = node.id;
+      const role = node.getAttribute?.("role");
+      if (role) entry.role = role;
+      const testId = node.getAttribute?.("data-testid");
+      if (testId) entry.testId = testId;
+      let directText = "";
+      for (const ch of node.childNodes || []) {
+        if (ch.nodeType === 3) directText += ch.textContent || "";
+      }
+      if (!directText && (!node.children || node.children.length === 0)) {
+        directText = String(node.innerText || node.textContent || "");
+      }
+      directText = directText.replace(/\\s+/g, " ").trim();
+      if (directText) entry.text = directText.slice(0, 140);
+
+      const children = [];
+      if (node.shadowRoot) {
+        const srChildren = [];
+        for (const sc of node.shadowRoot.children || []) {
+          const mapped = walkDom(sc, depth + 1);
+          if (mapped) srChildren.push(mapped);
+          if (nodesVisited >= maxNodes) break;
+        }
+        if (srChildren.length > 0) entry.shadowChildren = srChildren;
+      }
+      if (tag === "iframe" || tag === "frame") {
+        entry.src = node.getAttribute?.("src") || "";
+        try {
+          const fdoc = node.contentDocument;
+          if (fdoc && !visitedDocs.has(fdoc)) {
+            visitedDocs.add(fdoc);
+            const froot = fdoc.body || fdoc.documentElement;
+            const mapped = froot ? walkDom(froot, depth + 1) : null;
+            if (mapped) entry.frameDocument = mapped;
+          }
+        } catch {}
+      }
+      for (const ch of node.children || []) {
+        const mapped = walkDom(ch, depth + 1);
+        if (mapped) children.push(mapped);
+        if (nodesVisited >= maxNodes) break;
+      }
+      if (children.length > 0) entry.children = children;
+      return entry;
+    }
+
+    const rootEl = document.body || document.documentElement;
+    const rawText = (document.body?.innerText || document.documentElement?.textContent || "").trim();
+    return {
+      ok: true,
+      title: document.title || "",
+      url: typeof location !== "undefined" ? location.href : document.URL || "",
+      readyState: document.readyState || "complete",
+      text: rawText.slice(0, maxTextChars),
+      textTruncated: rawText.length > maxTextChars,
+      nodeCount: nodesVisited,
+      tree: rootEl ? walkDom(rootEl, 0) : null,
     };
   })()`;
 }

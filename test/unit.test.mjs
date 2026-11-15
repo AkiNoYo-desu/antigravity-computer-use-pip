@@ -1,11 +1,26 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import vm from "node:vm";
 import { PassThrough } from "node:stream";
 import { AXDiffTracker } from "../src/diff.mjs";
-import { parseCDPKeyChord } from "../src/keys.mjs";
-import { extractTopLevelBindings } from "../src/cua-repl.mjs";
+import { parseCDPKeyChord, CDP_MODIFIER_BITS, hasCDPModifier } from "../src/keys.mjs";
+import { extractTopLevelBindings, CUAReplRuntime } from "../src/cua-repl.mjs";
 import { createFrameParser, MCPStdioServer, JSONRPC_ERRORS } from "../src/protocol.mjs";
-import { planCodexCursorMotion, simulateCodexSpring } from "../src/browser-ax.mjs";
+import {
+  planCodexCursorMotion,
+  simulateCodexSpring,
+  buildPasteExpr,
+  buildLocatorPipelineExpr,
+  buildDomSnapshotExpr,
+} from "../src/browser-ax.mjs";
+import {
+  checkBrowserUrlSafety,
+  checkUploadPathSafety,
+  assertSafeUploadPath,
+} from "../src/safety-policy.mjs";
 
 test("AXDiffTracker: initial tree, unchanged, compact diff, >75% fallback, disableDiffing, and screenshot reset", () => {
   const tracker = new AXDiffTracker();
@@ -361,4 +376,511 @@ test("Codex 240Hz VelocityVerletSimulation: unit-range [0,1] springs converge sm
       assert.ok(frame.delta < 0.015, `Premature press-scale snap jump: ${frame.prev} -> ${frame.value}`);
     }
   }
+});
+
+test("CDP_MODIFIER_BITS & hasCDPModifier: case-insensitive modifier matching across Alt/Control/Meta/Shift and aliases", () => {
+  assert.equal(CDP_MODIFIER_BITS.alt, 1);
+  assert.equal(CDP_MODIFIER_BITS.Alt, 1);
+  assert.equal(CDP_MODIFIER_BITS.ctrl, 2);
+  assert.equal(CDP_MODIFIER_BITS.Ctrl, 2);
+  assert.equal(CDP_MODIFIER_BITS.Control, 2);
+  assert.equal(CDP_MODIFIER_BITS.meta, 4);
+  assert.equal(CDP_MODIFIER_BITS.Meta, 4);
+  assert.equal(CDP_MODIFIER_BITS.shift, 8);
+  assert.equal(CDP_MODIFIER_BITS.Shift, 8);
+
+  // Alt (1) + Shift (8) = 9
+  for (const hit of ["Alt", "alt", "ALT", "option", "opt"]) {
+    assert.equal(hasCDPModifier(9, hit), true, `Expected bitmask 9 to match '${hit}'`);
+  }
+  for (const hit of ["Shift", "shift", "SHIFT"]) {
+    assert.equal(hasCDPModifier(9, hit), true, `Expected bitmask 9 to match '${hit}'`);
+  }
+  for (const miss of ["Control", "Ctrl", "ctrl", "Meta", "meta", "cmd", ""]) {
+    assert.equal(hasCDPModifier(9, miss), false, `Expected bitmask 9 NOT to match '${miss}'`);
+  }
+
+  // Control (2) + Meta (4) = 6
+  for (const hit of ["Control", "control", "Ctrl", "ctrl", "Meta", "meta", "cmd", "command"]) {
+    assert.equal(hasCDPModifier(6, hit), true, `Expected bitmask 6 to match '${hit}'`);
+  }
+  assert.equal(hasCDPModifier(6, "Alt"), false);
+  assert.equal(hasCDPModifier(6, "Shift"), false);
+});
+
+test("AXDiffTracker: value/label edits on shifted [N] lines are never masked by index-shift normalization", () => {
+  const tracker = new AXDiffTracker();
+  const base = [
+    'Window #10 "Form"',
+    '  [1] TextField "Email" value=""',
+    '  [2] Button "Submit"',
+    '  [3] StaticText "Status: Idle"',
+    '  [4] StaticText "Step 1"',
+    '  [5] StaticText "Step 2"',
+    '  [6] StaticText "Step 3"',
+    '  [7] StaticText "Step 4"',
+    '  [8] StaticText "Step 5"',
+    '  [9] StaticText "Step 6"',
+  ].join("\n");
+  tracker.format("win:shift-edit", base);
+
+  const next = [
+    'Window #10 "Form"',
+    '  [1] StaticText "Notice"',
+    '  [2] TextField "Email" value="alice@example.test"',
+    '  [3] Button "Submit"',
+    '  [4] StaticText "Status: Idle"',
+    '  [5] StaticText "Step 1"',
+    '  [6] StaticText "Step 2"',
+    '  [7] StaticText "Step 3"',
+    '  [8] StaticText "Step 4"',
+    '  [9] StaticText "Step 5"',
+    '  [10] StaticText "Step 6"',
+  ].join("\n");
+  const diff = tracker.format("win:shift-edit", next);
+  assert.equal(diff.isDiff, true);
+  assert.match(diff.text, /\+   \[1\] StaticText "Notice"/);
+  assert.match(diff.text, /-   \[1\] TextField "Email" value=""/);
+  assert.match(diff.text, /\+   \[2\] TextField "Email" value="alice@example\.test"/);
+  assert.doesNotMatch(diff.text, /Step 3/);
+});
+
+test("Safety policy: blocks obfuscated URLs, view-source:file, cloud metadata, and browser settings while allowing localhost; blocks sensitive upload paths & symlinks", (t) => {
+  for (const blockedUrl of [
+    "javascript:alert(1)",
+    "java\n\tscript:alert(1)",
+    "view-source:file:///etc/passwd",
+    "http://169.254.169.254/latest/meta-data/",
+    "http://[::ffff:169.254.169.254]/latest/meta-data/",
+    "chrome://settings",
+    "chrome://settings/passwords",
+    "brave://extensions/",
+  ]) {
+    const res = checkBrowserUrlSafety(blockedUrl);
+    assert.equal(res.safe, false, `Expected URL '${blockedUrl}' to be blocked`);
+  }
+
+  for (const safeUrl of [
+    "http://localhost:3000/dashboard",
+    "http://127.0.0.1:8080/health",
+    "https://example.com/docs",
+  ]) {
+    const res = checkBrowserUrlSafety(safeUrl);
+    assert.equal(res.safe, true, `Expected URL '${safeUrl}' to be allowed: ${res.reason || ""}`);
+  }
+
+  for (const blockedPath of [
+    "~/.ssh/id_rsa",
+    "/etc/passwd",
+    "/private/etc/hosts",
+    "~/Library/Application Support/Google/Chrome/Default/Login Data",
+  ]) {
+    const res = checkUploadPathSafety(blockedPath);
+    assert.equal(res.safe, false, `Expected upload path '${blockedPath}' to be blocked`);
+    assert.throws(() => assertSafeUploadPath(blockedPath), /Blocked unsafe upload path/);
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-upload-safety-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const safeFile = path.join(tmpDir, "report.txt");
+  fs.writeFileSync(safeFile, "ok\n", "utf8");
+  const symlinkToSecret = path.join(tmpDir, "innocent.txt");
+  fs.symlinkSync("/etc/passwd", symlinkToSecret);
+
+  assert.equal(checkUploadPathSafety(safeFile).safe, true);
+  assert.equal(assertSafeUploadPath(safeFile), fs.realpathSync(safeFile));
+  assert.equal(checkUploadPathSafety(symlinkToSecret).safe, false);
+});
+
+test("buildPasteExpr format='md': converts Markdown to sanitized HTML + plain fallback via ClipboardEvent and escapes XSS", () => {
+  const execCommands = [];
+  const dispatchedEvents = [];
+  class FakeDataTransfer {
+    constructor() {
+      this.data = {};
+    }
+    setData(type, val) {
+      this.data[type] = val;
+    }
+    getData(type) {
+      return this.data[type] || "";
+    }
+  }
+  class FakeClipboardEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.clipboardData = init.clipboardData;
+      this.bubbles = Boolean(init.bubbles);
+      this.cancelable = Boolean(init.cancelable);
+    }
+  }
+  const editorEl = {
+    nodeType: 1,
+    tagName: "DIV",
+    isConnected: true,
+    isContentEditable: true,
+    focus() {},
+    getBoundingClientRect: () => ({ left: 20, top: 30, width: 300, height: 120 }),
+    dispatchEvent(ev) {
+      dispatchedEvents.push(ev);
+      return true;
+    },
+    closest: () => null,
+  };
+  const doc = {
+    activeElement: editorEl,
+    body: editorEl,
+    defaultView: null,
+    execCommand(cmd, _ui, val) {
+      execCommands.push({ cmd, val });
+      return true;
+    },
+    querySelectorAll: () => [],
+  };
+  const win = { frameElement: null };
+  doc.defaultView = win;
+  editorEl.ownerDocument = doc;
+
+  const md = [
+    "# Summary",
+    "",
+    "- **Bold** item & `inline()`",
+    "- [Docs](https://example.test/docs)",
+    "- [Bad](javascript:alert(1))",
+    "",
+    "<script>alert('xss')</script>",
+  ].join("\n");
+
+  const res = vm.runInContext(
+    buildPasteExpr(null, md, "md"),
+    vm.createContext({
+      document: doc,
+      window: win,
+      DataTransfer: FakeDataTransfer,
+      ClipboardEvent: FakeClipboardEvent,
+      Event: class {
+        constructor(type, opts) {
+          this.type = type;
+          Object.assign(this, opts);
+        }
+      },
+      CSS: { escape: (s) => String(s) },
+    }),
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(dispatchedEvents.length, 1);
+  const dtHtml = dispatchedEvents[0].clipboardData.getData("text/html");
+  const dtPlain = dispatchedEvents[0].clipboardData.getData("text/plain");
+  assert.match(dtHtml, /<h1>Summary<\/h1>/);
+  assert.match(dtHtml, /<ul><li><strong>Bold<\/strong> item &amp; <code>inline\(\)<\/code><\/li>/);
+  assert.match(dtHtml, /<a href="https:\/\/example\.test\/docs">Docs<\/a>/);
+  assert.doesNotMatch(dtHtml, /javascript:/i);
+  assert.doesNotMatch(dtHtml, /<script>/i);
+  assert.match(dtHtml, /&lt;script&gt;alert/);
+  assert.match(dtPlain, /Bold item & inline\(\)/);
+  assert.equal(execCommands[0]?.cmd, "insertHTML");
+  assert.equal(execCommands[0]?.val, dtHtml);
+});
+
+test("buildLocatorPipelineExpr & buildDomSnapshotExpr: resolves nested ShadowRoot -> same-origin iframe -> ShadowRoot for getByRole, getByText, getByLabel, selectOption, and setChecked", () => {
+  const makeNode = ({
+    tag,
+    nodeType = 1,
+    id = "",
+    attrs = {},
+    text = "",
+    value = "",
+    checked = false,
+    ownerDocument = null,
+    options = [],
+    multiple = false,
+  }) => {
+    const attrMap = new Map(Object.entries(attrs));
+    if (id) attrMap.set("id", id);
+    const node = {
+      nodeType,
+      tagName: String(tag || "").toUpperCase(),
+      id,
+      value,
+      checked,
+      multiple,
+      options,
+      isConnected: true,
+      shadowRoot: null,
+      contentDocument: null,
+      parentElement: null,
+      ownerDocument,
+      children: [],
+      childNodes: text ? [{ nodeType: 3, textContent: text }] : [],
+      get textContent() {
+        return this.childNodes.map((c) => c.textContent || "").join("") || "";
+      },
+      get innerText() {
+        return this.textContent;
+      },
+      getAttribute(k) {
+        return attrMap.has(k) ? attrMap.get(k) : null;
+      },
+      hasAttribute(k) {
+        return attrMap.has(k);
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (sel === "[data-ag-cua-ignore]" && cur.hasAttribute?.("data-ag-cua-ignore")) return cur;
+          if (sel === "label" && cur.tagName === "LABEL") return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      matches(sel) {
+        if (sel.startsWith("#")) return this.id === sel.slice(1);
+        if (sel.startsWith("[data-testid]")) return this.hasAttribute("data-testid");
+        if (sel.startsWith("[placeholder]")) return this.hasAttribute("placeholder");
+        return this.tagName === sel.toUpperCase();
+      },
+      appendChild(ch) {
+        ch.parentElement = this;
+        if (!ch.ownerDocument && this.ownerDocument) ch.ownerDocument = this.ownerDocument;
+        this.childNodes.push(ch);
+        if (ch.nodeType === 1) this.children.push(ch);
+        return ch;
+      },
+      attachShadow() {
+        const sr = {
+          nodeType: 11,
+          children: [],
+          childNodes: [],
+          ownerDocument: this.ownerDocument,
+          appendChild(ch) {
+            ch.parentElement = null;
+            this.childNodes.push(ch);
+            if (ch.nodeType === 1) this.children.push(ch);
+            return ch;
+          },
+          querySelectorAll(sel) {
+            return queryRoot(this, sel);
+          },
+          querySelector(sel) {
+            return queryRoot(this, sel)[0] || null;
+          },
+        };
+        this.shadowRoot = sr;
+        return sr;
+      },
+      scrollIntoView() {},
+      getBoundingClientRect: () => ({ left: 40, top: 60, width: 120, height: 32, right: 160, bottom: 92 }),
+      dispatchEvent() {
+        return true;
+      },
+      querySelector(sel) {
+        return queryRoot(this, sel)[0] || null;
+      },
+      querySelectorAll(sel) {
+        return queryRoot(this, sel);
+      },
+    };
+    return node;
+  };
+
+  function matchesSelectorList(el, sel) {
+    const parts = String(sel).split(",").map((s) => s.trim());
+    return parts.some((p) => {
+      if (p === "*") return true;
+      if (p === "[data-testid]") return el.hasAttribute?.("data-testid");
+      if (p === "[placeholder]") return el.hasAttribute?.("placeholder");
+      if (p === "[role]") return el.hasAttribute?.("role");
+      if (p === "[contenteditable]") return Boolean(el.isContentEditable);
+      if (/^label\[for="(.+)"\]$/.test(p)) {
+        const m = /^label\[for="(.+)"\]$/.exec(p);
+        return el.tagName === "LABEL" && el.getAttribute?.("for") === m[1];
+      }
+      if (p.startsWith("#")) return el.id === p.slice(1);
+      return el.tagName === p.toUpperCase();
+    });
+  }
+
+  function queryRoot(root, sel) {
+    const out = [];
+    const walk = (container) => {
+      for (const c of container.children || []) {
+        if (matchesSelectorList(c, sel)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(root);
+    return out;
+  }
+
+  const makeDoc = (frameEl = null) => {
+    const idMap = new Map();
+    const doc = {
+      nodeType: 9,
+      children: [],
+      body: null,
+      defaultView: {
+        frameElement: frameEl,
+        getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+      },
+      getElementById: (id) => idMap.get(id) || null,
+      querySelectorAll: (sel) => queryRoot(doc.body, sel),
+      querySelector: (sel) => queryRoot(doc.body, sel)[0] || null,
+      _register(el) {
+        if (el.id) idMap.set(el.id, el);
+      },
+    };
+    doc.body = makeNode({ tag: "BODY", ownerDocument: doc });
+    doc.children.push(doc.body);
+    return doc;
+  };
+
+  const topDoc = makeDoc(null);
+  const outerWidget = makeNode({ tag: "DIV", attrs: { "data-testid": "outer-widget" }, ownerDocument: topDoc });
+  topDoc.body.appendChild(outerWidget);
+  const outerShadow = outerWidget.attachShadow();
+  const nestedFrame = makeNode({ tag: "IFRAME", id: "inner-frame", ownerDocument: topDoc });
+  outerShadow.appendChild(nestedFrame);
+
+  const innerDoc = makeDoc(nestedFrame);
+  nestedFrame.contentDocument = innerDoc;
+  const innerCard = makeNode({ tag: "DIV", ownerDocument: innerDoc });
+  innerDoc.body.appendChild(innerCard);
+  const innerShadow = innerCard.attachShadow();
+
+  const planLabel = makeNode({ tag: "LABEL", attrs: { for: "plan-select" }, text: "Subscription Plan", ownerDocument: innerDoc });
+  const optBasic = { value: "basic", text: "Basic", index: 0, selected: true };
+  const optPro = { value: "pro", text: "Pro Tier", index: 1, selected: false };
+  const planSelect = makeNode({
+    tag: "SELECT",
+    id: "plan-select",
+    attrs: { "data-testid": "plan-picker" },
+    options: [optBasic, optPro],
+    ownerDocument: innerDoc,
+  });
+  innerDoc._register(planSelect);
+  const agreeBox = makeNode({
+    tag: "INPUT",
+    attrs: { type: "checkbox", "aria-label": "Accept SLA" },
+    ownerDocument: innerDoc,
+  });
+  const saveBtn = makeNode({ tag: "BUTTON", text: "Save Tier", ownerDocument: innerDoc });
+  innerShadow.appendChild(planLabel);
+  innerShadow.appendChild(planSelect);
+  innerShadow.appendChild(agreeBox);
+  innerShadow.appendChild(saveBtn);
+
+  const runPipe = (steps, opSpec) =>
+    JSON.parse(
+      JSON.stringify(
+        vm.runInContext(
+          buildLocatorPipelineExpr(steps, opSpec),
+          vm.createContext({
+            document: topDoc,
+            window: topDoc.defaultView,
+            CSS: { escape: (s) => String(s) },
+            Event: class {
+              constructor(type, opts) {
+                this.type = type;
+                Object.assign(this, opts);
+              }
+            },
+          }),
+        ),
+      ),
+    );
+
+  // Nested ShadowRoot -> iframe -> ShadowRoot lookup via role, text, and label
+  assert.equal(runPipe([{ kind: "role", role: "button", name: "Save Tier" }], { op: "count" }).count, 1);
+  assert.equal(runPipe([{ kind: "text", text: "Save Tier", exact: true }], { op: "isVisible" }).visible, true);
+  const selRes = runPipe(
+    [{ kind: "label", text: "Subscription Plan" }],
+    { op: "selectOption", values: ["pro"] },
+  );
+  assert.equal(selRes.ok, true);
+  assert.deepEqual(selRes.selectedValues, ["pro"]);
+  assert.equal(optBasic.selected, false);
+  assert.equal(optPro.selected, true);
+  assert.equal(planSelect.value, "pro");
+
+  const chkRes = runPipe(
+    [{ kind: "role", role: "checkbox", name: "Accept SLA" }],
+    { op: "setChecked", checked: true },
+  );
+  assert.equal(chkRes.ok, true);
+  assert.equal(chkRes.needsClick, true);
+
+  const snap = vm.runInContext(
+    buildDomSnapshotExpr({ maxDepth: 10, maxNodes: 100 }),
+    vm.createContext({ document: topDoc }),
+  );
+  assert.equal(snap.ok, true);
+  assert.match(JSON.stringify(snap.tree), /Save Tier/);
+});
+
+test("CUAReplRuntime: emits [cua_repl API quickstart] once on first surface call, exposes nodeRepl.cwd(), and aborts timed-out scripts cleanly", async () => {
+  let getTabCalls = 0;
+  const mockBrowserManager = {
+    async getTab(id) {
+      getTabCalls += 1;
+      return {
+        id: String(id),
+        browserId: "iab",
+        async getAXState() {
+          return { stateText: `AX state for ${id}` };
+        },
+      };
+    },
+  };
+  const repl = new CUAReplRuntime({
+    macBridge: {},
+    browserManager: mockBrowserManager,
+    diffTracker: new AXDiffTracker(),
+  });
+
+  // 1. nodeRepl.cwd() works as a function returning process.cwd()
+  const cwdOut = await repl.execute("return nodeRepl.cwd();");
+  assert.equal(cwdOut[0].text, process.cwd());
+
+  // 2. First surface call queues [cua_repl API quickstart] once; second call does not repeat it
+  const firstSurface = await repl.execute(`await cua.getTab("mock-tab-1", { emit: false }); return "first-ok";`);
+  assert.ok(
+    firstSurface.some((c) => c.type === "text" && c.text.includes("[cua_repl API quickstart]")),
+    "First surface call must emit [cua_repl API quickstart]",
+  );
+  const secondSurface = await repl.execute(`await cua.getTab("mock-tab-1", { emit: false }); return "second-ok";`);
+  assert.equal(
+    secondSurface.some((c) => c.type === "text" && c.text.includes("[cua_repl API quickstart]")),
+    false,
+    "Second surface call must not repeat [cua_repl API quickstart]",
+  );
+
+  // 3. Timeout aborts execution and blocks subsequent zombie surface actions in the expired async context
+  const callsBeforeTimeout = getTabCalls;
+  let zombieError = null;
+  repl.context.__captureZombieErr = (err) => {
+    zombieError = err;
+  };
+  await assert.rejects(
+    () =>
+      repl.execute(
+        `
+        await new Promise((r) => setTimeout(r, 45));
+        try {
+          await cua.getTab("mock-tab-1", { emit: false });
+        } catch (err) {
+          __captureZombieErr(err?.message || String(err));
+        }
+        `,
+        15,
+      ),
+    /timed out after 15ms/i,
+  );
+  await new Promise((r) => setTimeout(r, 60));
+  assert.match(String(zombieError || ""), /timed out after 15ms/i);
+  assert.equal(getTabCalls, callsBeforeTimeout, "Timed-out turn must not execute post-timeout getTab()");
+
+  // 4. Subsequent execution recovers cleanly
+  const afterRecovery = await repl.execute('return "recovered";');
+  assert.equal(afterRecovery[0].text, "recovered");
 });

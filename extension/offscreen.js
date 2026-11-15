@@ -1,6 +1,30 @@
-// Antigravity in Chrome — Offscreen MV3 Service Worker Keepalive (20s runtime port heartbeat)
+// Antigravity in Chrome — Offscreen MV3 Service Worker Keepalive (Web Lock + Blob URL pulse + 20s port heartbeat)
 let port = null;
 let heartbeatTimer = null;
+let activeBlobUrl = null;
+
+function acquireKeepaliveWebLock() {
+  try {
+    if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+      navigator.locks.request("ag-offscreen-keepalive", () => new Promise(() => {})).catch(() => {});
+    }
+  } catch {}
+}
+
+function pulseBlobKeepalive() {
+  try {
+    if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function" && typeof Blob === "function") {
+      if (activeBlobUrl) {
+        try {
+          URL.revokeObjectURL(activeBlobUrl);
+        } catch {}
+        activeBlobUrl = null;
+      }
+      const blob = new Blob([String(Date.now())], { type: "text/plain" });
+      activeBlobUrl = URL.createObjectURL(blob);
+    }
+  } catch {}
+}
 
 function connectKeepalive() {
   try {
@@ -9,6 +33,7 @@ function connectKeepalive() {
       port = null;
       setTimeout(connectKeepalive, 1500);
     });
+    pulseBlobKeepalive();
     port.postMessage({ type: "heartbeat", ts: Date.now() });
   } catch {
     port = null;
@@ -16,9 +41,11 @@ function connectKeepalive() {
   }
 }
 
+acquireKeepaliveWebLock();
 connectKeepalive();
 
 heartbeatTimer = setInterval(() => {
+  pulseBlobKeepalive();
   if (!port) {
     connectKeepalive();
     return;

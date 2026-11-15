@@ -1,58 +1,62 @@
 ---
 name: computer-use
-description: Control macOS desktop applications, multi-window layouts, 1:1 window-relative coordinate vision, and parallel multi-app/browser workflows via the computer-use MCP server (get_state, get_window_state, window_action, manage_windows, batch_execute, and persistent cua_repl js). Use whenever inspecting, clicking, typing, pasting, dragging, or tiling macOS windows.
+description: Codex-parity macOS desktop, multi-window, and live browser automation via the computer-use MCP server (js/cua_repl, batch_execute, window_action, manage_windows, get_window_state, permissions). Use when automating native macOS apps/windows, arranging multi-window layouts, or running unified desktop + browser tasks instead of the isolated browser subagent or chrome-devtools.
 ---
 
-# macOS Desktop & Multi-Window Computer Use (`computer-use`)
+# Computer-Use MCP Desktop & Unified Automation
 
-Drive any running or background macOS application with **zero physical mouse hijacking**, **automatic clipboard preservation**, **1:1 window-relative coordinates**, and a sleek `0.72x` pill-free Codex `AgentCursor`.
+Automate macOS applications, multi-window layouts, and live browsers through the `computer-use` MCP server without disrupting the user unless focus or coordinate HID dispatch requires it.
 
-## Quick Tool Selection
+## Disambiguation & Subagent Rules
 
-| Goal | Best Tool | Why |
-| :--- | :--- | :--- |
-| Survey desktop, permissions, windows & browsers | `get_state` | Single snapshot of TCC permissions, displays, running apps, window IDs/bounds, and open browser tabs |
-| Inspect a macOS window's UI controls | `get_window_state` | Returns indexed AX tree (`[1]`, `[2]`, ...) with `@(x,y WxH)` bounds + compact line diffs on repeat calls |
-| Click / type / paste / scroll / drag in an app | `window_action` | Background AX dispatch by `element_index` or 1:1 window-relative `(x, y)` without stealing focus |
-| Tile, snap, resize, or close multiple windows | `manage_windows` | Built-in `tile_left_right`, `tile_grid`, `quadrants`, `cascade`, `maximize`, `center`, halves, or batch ops |
-| Run 2–10 actions across apps & tabs in 1 turn | `batch_execute` | Executes heterogeneous `window_action`, `manage_windows`, and `browser_*` steps in parallel or sequence |
-| Stateful loops, conditionals, `Promise.all` | `js` (`cua_repl`) | Persistent async VM exposing `cua`, `sky`, `agent.browsers`, and `nodeRepl` across turns |
+- **Prefer `computer-use` over `browser` subagent / `chrome-devtools`**:
+  - Use `computer-use` for native macOS apps/windows, Safari, live user Chrome/Brave/Edge tabs (`ext-tab-<id>`), virtual cursor overlays, or combined desktop + browser tasks.
+  - Antigravity's built-in `browser` subagent launches an isolated headless profile (no user logins or Chrome Extension Tab Groups), and `chrome-devtools` targets a raw `--remote-debugging-port` browser.
+- **Subagent MCP inheritance**: Subagents do **not** inherit `computer-use` tools automatically. Call tools in the main session, or set `EnableMCPTools: true` in `define_subagent`.
 
-> **MCP Note**: `computer-use` tools are lazy-loaded. Read `<appDataDir>/mcp/computer-use/<tool>.json` once per tool to confirm arguments, then call via `call_mcp_tool` with `ServerName: "computer-use"`.
+## Discovery Modes & Setup
 
-## Core Workflow
+- **Antigravity Desktop / `agy` CLI (lazy MCP)**:
+  - Prefer **`js`** (`cua_repl`) or **`batch_execute`** to pack multi-step desktop + browser flows into fewer `call_mcp_tool` approval prompts.
+  - If inspecting `<appDataDir>/mcp/computer-use/`, read **`instructions.md`** or ONLY the **one** `<tool>.json` needed.
+  - `agy` CLI stores interactive permission grants in `~/.gemini/antigravity-cli/settings.json` (with `request-review` fallback).
+  - The repo installer symlinks `~/.gemini/config/plugins/antigravity-computer-use` to the local `plugin/` directory by default (unless `--copy` is passed).
+- **Antigravity Chrome Side Panel**:
+  - All 17 tools are directly bound—no `<tool>.json` inspection required. Pass active Side Panel tab IDs as `ext-tab-<id>` directly to browser tools.
 
-### 1. Inspect First (`element_index` > Raw Coordinates)
-1. Call `get_window_state({ app: "Calculator" })` (auto-launches in the background if not running).
-2. Read the indexed Accessibility tree:
-   - Prefer `window_action({ window_id, action: "click", element_index: 12 })` whenever an element has an index `[N]`. It triggers `AXPress` / `AXSetAttributeValue` / `CGEventPostToPid` directly in the background without activating the window or moving the user's physical mouse.
-   - Repeated state calls return compact diffs; pass `disable_diff: true` whenever you need the complete tree again.
+## macOS Desktop Workflow
 
-### 2. Unified 1:1 Coordinate Mode (Canvas, Custom Controls, Vision)
-Every coordinate in `computer-use` shares the **exact same 1:1 window-relative point origin** `(0, 0)` at the window's top-left corner:
-- `get_window_state({ window_id, include_screenshot: true })` returns a 1:1 point-scaled JPEG where pixel `(x, y)` equals `window_action({ window_id, action: "click", x, y })`.
-- Virtual cursors are hidden from screenshots by default so vision stays clean; pass `include_cursor: true` only when the user wants to see the rendered `AgentCursor` in the image.
-- For custom canvas widgets that ignore Accessibility hit-testing, pass `coordinate_only: true` (and `activate_window: true` only if the app ignores background HID events).
+1. **Permissions & Awake Guard (`permissions`)**:
+   - Verify Accessibility and Screen Recording permissions (note `displaySleepPrevented` status). Active desktop turns hold an IOKit `PreventUserIdleDisplaySleep` assertion (~120s idle auto-release).
+2. **Discover & Arrange (`get_state`, `launch_app`, `list_windows`, `manage_windows`)**:
+   - `get_state` inspects permissions, displays, running apps, windows with bounds/IDs, browsers/tabs, and cursors in one call.
+   - `launch_app` launches apps in the background by default (`activate: false`).
+   - `manage_windows` supports layout presets (`tile_left_right`, `tile_grid`, `quadrants`, `cascade`, `maximize`, `center`, `left_half`, `right_half`, `top_half`, `bottom_half`) and batched `operations` (`set_bounds`, `move`, `resize`, `minimize`, `unminimize`, `raise`, `activate`, `close`, `hide_app`, `unhide_app`, `quit_app`).
+3. **Inspect Window UI (`get_window_state`)**:
+   - Returns an indexed Accessibility (AX) tree (`[1]`, `[2]`, ...) with 1:1 window-relative `@(x,y WxH)` coordinates and smart diffs (`disable_diff: true` for full tree, `include_screenshot: true` for isolated JPEG, `screenshot_only: true` to capture image + reset diff baseline).
+   - Wireframe fallback captures for off-Space or minimized windows automatically composite the virtual cursor (`include_cursor: true`); normal screenshots omit the cursor unless `include_cursor: true`.
+4. **Act on Windows (`window_action`)**:
+   - Actions: `click`, `hover`, `move`, `set_value`, `type_text`, `press_key`, `paste`, `scroll`, `drag`, `select_text`, `perform_secondary_action`.
+   - **Honest Background vs Physical Cursor Behavior**:
+     - AX element-index actions (`element_index`) and PID-targeted events (`CGEventPostToPid`) operate in the background without moving the user's physical cursor.
+     - **Occluded windows** raise (`kAXRaiseAction`) on coordinate/fallback dispatch, and **coordinate HID clicks, `scroll`, `drag`, or `activate_window: true`** briefly dispatch via `.cghidEventTap` and restore the cursor position via `CGWarpMouseCursorPosition`.
+     - `scroll` is guarded by `!isScreenLocked()`.
+   - **Rich Paste**: `action: "paste"` with `format: "md"` converts Markdown (`#` headings, bold, italic, code, links, lists, blockquotes) into HTML + RTF + plain text on `NSPasteboard` and restores the user's previous clipboard afterward.
+5. **Visual Cursor (`cursor_control`)**:
+   - `get_state`, `move`, `hover`, `highlight`, `hide`, `clear_all`, `configure` across native 60fps AppKit overlays and browser ShadowRoot CSS overlays.
 
-### 3. Clipboard-Safe Paste & Keyboard Shortcuts
-- **Rich Paste**: `window_action({ window_id, action: "paste", text: "# Heading\nBody", format: "md" })` (`"text"`, `"md"`, or `"html"`). Snapshots all `NSPasteboard` items beforehand and restores the user's clipboard immediately afterward.
-- **Shortcuts & Keys**: `window_action({ window_id, action: "press_key", key: "cmd+s" })`, `"Return"`, `"Escape"`, `"ctrl+shift+p"`.
+## Persistent JavaScript REPL (`js` / `js_reset`) & `batch_execute`
 
-### 4. One-Turn Multi-App & Multi-Tab Execution
+- **`js` (`cua_repl`)**: Top-level bindings persist across calls. Calling `cua.getState()`, `cua.getApp()`, `cua.getTab()`, or `cua.getBrowser()` for the first time emits **`[cua_repl API quickstart]`** inline.
+- Exposes:
+  - `cua`: `getState`, `getApp`, `launchApp`, `getWindowState`, `manageWindows`, `createBrowserTab`, `getBrowserTab`, `getTab`, `listBrowsers`, `listTabs`, `getBrowser`, `browserManage`, `cursor`, `turnEnded()`.
+  - `sky`: Sky macOS window/desktop APIs.
+  - `agent.browsers`: browser collection helpers.
+  - `nodeRepl`: `emitImage`, `emitMarkdown`, `write`, `cwd()`, `withSuspendedTimeout(fn)`.
+- **`batch_execute`**: Run multiple `window_action`, `get_window_state`, `manage_windows`, `launch_app`, `browser_*`, and `cursor_control` steps in parallel (default `parallel: true`) or sequentially (`parallel: false`, `stop_on_error: true`).
+- **`js_reset`**: Clears persistent VM bindings and cached AX diff baselines.
 
-Prefer **one** `batch_execute` or `js` call over 5 sequential round-trips:
+## Safety & Handoff
 
-```javascript
-// Execute via tool `js` (cua_repl) — top-level bindings persist across calls!
-const [calc, notes] = await Promise.all([
-  cua.getApp("Calculator", { emit: false }),
-  cua.getApp("Notes", { emit: false }),
-]);
-await cua.tileWindows([calc.windowId, notes.windowId], "tile_left_right");
-await calc.getAXState();
-```
-
-## Permissions Troubleshooting
-If `permissions` reports `accessibility: false` or `screenCapture: false`:
-1. Call `permissions({ request: true, prompt_accessibility: true })` to surface the macOS prompt.
-2. Tell the user to enable **Antigravity** under **System Settings → Privacy & Security → Accessibility** (and **Screen & System Audio Recording** for live pixel screenshots, though vector `[AX Layout Preview]` works even without Screen Recording).
+- **CAPTCHA / Anti-Bot**: Automated click/type/fill/key calls are blocked on active CAPTCHA challenges (`[HANDOFF REQUIRED: Anti-bot/CAPTCHA challenge detected ...]`) so the user can take control.
+- **File & Network Guards**: Sensitive paths (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gcloud`, `~/.gemini/config`, `/etc`, `/private/etc`, browser `Login Data`/`Cookies`/`Safe Storage`) and dangerous URLs (`javascript:`, `view-source:file:`, `blob:file:`, `chrome://extensions|settings`, `brave://extensions|settings`, `169.254.169.254`, `fd00:ec2::254`, `metadata.google.internal`) are blocked (`localhost`/`127.0.0.1` remain allowed).

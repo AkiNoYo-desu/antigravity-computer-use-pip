@@ -176,6 +176,12 @@ function formatBridgeStatusNotice(rawError) {
   ) {
     return "Extension service worker is waking up. Click Reconnect if offline.";
   }
+  if (/forbidden|not found|specified native messaging host/i.test(msg)) {
+    const extId = globalThis.chrome?.runtime?.id;
+    return extId
+      ? `Native bridge status: ${msg} (Extension ID: ${extId})`
+      : `Native bridge status: ${msg}`;
+  }
   return `Native bridge status: ${msg}`;
 }
 
@@ -196,6 +202,7 @@ function renderStatus(state) {
 
   const groups = Array.isArray(state.sessionGroups) ? state.sessionGroups : [];
   const attachedCount = Number(state.attachedTabCount || 0);
+  const scratchCount = Number(state.scratchTabCount || 0);
   groupCountEl.textContent = String(groups.length);
   attachedCountEl.textContent = String(attachedCount);
 
@@ -212,6 +219,8 @@ function renderStatus(state) {
     groupSummaryEl.textContent = `Active group${groups.length > 1 ? "s" : ""}: ${names}`;
   } else if (attachedCount > 0) {
     groupSummaryEl.textContent = `${attachedCount} claimed tab${attachedCount > 1 ? "s" : ""} controlled in-place.`;
+  } else if (scratchCount > 0) {
+    groupSummaryEl.textContent = `${scratchCount} agent tab${scratchCount > 1 ? "s" : ""} open (in your control).`;
   } else if (state.standaloneNotice) {
     groupSummaryEl.textContent = state.standaloneNotice;
   } else if (!connected && state.lastNativeError) {

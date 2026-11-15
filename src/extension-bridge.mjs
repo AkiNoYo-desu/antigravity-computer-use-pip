@@ -52,6 +52,9 @@ class FrameReader {
   }
 }
 
+const MAX_EXPRESSION_CACHE_KEYS = 128;
+const MAX_CACHED_EXPRESSION_LENGTH = 32768;
+
 /**
  * Persistent Unix Domain Socket Client connected to one running `antigravity-native-host.mjs` instance
  * (corresponding to one live Chromium/Brave/Chrome/Edge/Arc profile with the unpacked MV3 extension).
@@ -59,6 +62,7 @@ class FrameReader {
 export class ExtensionSocketClient extends EventEmitter {
   constructor(sockPath) {
     super();
+    this.setMaxListeners(0);
     this.sockPath = sockPath;
     this.socket = null;
     this.connected = false;
@@ -69,6 +73,8 @@ export class ExtensionSocketClient extends EventEmitter {
     this.hostPid = null;
     this.registeredExpressionKeys = new Set();
     this.downloadsById = new Map();
+    this.lastEventAt = 0;
+    this.focusSummary = null;
   }
 
   async connect(timeoutMs = 1500) {
@@ -147,6 +153,7 @@ export class ExtensionSocketClient extends EventEmitter {
     }
 
     if (msg.method === "bridgeHello" && msg.params) {
+      this.lastEventAt = Date.now();
       this.info = { ...(this.info || {}), ...msg.params };
       if (msg.params.hostPid) this.hostPid = msg.params.hostPid;
       this.emit("hello", this.info);
@@ -154,12 +161,14 @@ export class ExtensionSocketClient extends EventEmitter {
     }
 
     if (msg.method === "downloadEvent" && msg.params) {
+      this.lastEventAt = Date.now();
       this._recordDownloadEvent(msg.params);
       this.emit("downloadEvent", msg.params);
       return;
     }
 
     if (msg.method) {
+      this.lastEventAt = Date.now();
       this.emit(msg.method, msg.params || {});
     }
   }
@@ -208,11 +217,28 @@ export class ExtensionSocketClient extends EventEmitter {
     });
   }
 
-  async sendCdpWithCache({ tabId, targetId, sessionId, method, params = {} }, timeoutMs = 15000) {
+  _rememberCachedExpressionKey(hashKey) {
+    if (this.registeredExpressionKeys.has(hashKey)) {
+      this.registeredExpressionKeys.delete(hashKey);
+    }
+    this.registeredExpressionKeys.add(hashKey);
+    while (this.registeredExpressionKeys.size > MAX_EXPRESSION_CACHE_KEYS) {
+      const oldest = this.registeredExpressionKeys.values().next().value;
+      if (oldest === undefined) break;
+      this.registeredExpressionKeys.delete(oldest);
+    }
+  }
+
+  async sendCdpWithCache(
+    { tabId, targetId, sessionId, method, params = {}, cache = true },
+    timeoutMs = 15000,
+  ) {
     const canCache =
+      cache !== false &&
       method === "Runtime.evaluate" &&
       typeof params?.expression === "string" &&
-      params.expression.length >= 1400;
+      params.expression.length >= 1400 &&
+      params.expression.length <= MAX_CACHED_EXPRESSION_LENGTH;
 
     if (!canCache) {
       return await this.request("sendCdp", { tabId, targetId, sessionId, method, params }, timeoutMs);
@@ -221,8 +247,8 @@ export class ExtensionSocketClient extends EventEmitter {
     const hashKey = `expr_${crypto.createHash("sha1").update(params.expression).digest("hex").slice(0, 20)}`;
     if (!this.registeredExpressionKeys.has(hashKey)) {
       await this.request("registerCachedExpression", { key: hashKey, expression: params.expression }, 5000);
-      this.registeredExpressionKeys.add(hashKey);
     }
+    this._rememberCachedExpressionKey(hashKey);
 
     const slimParams = { ...params };
     delete slimParams.expression;
@@ -243,7 +269,7 @@ export class ExtensionSocketClient extends EventEmitter {
       if (err?.code === -32004 || /cache miss/i.test(err?.message || "")) {
         this.registeredExpressionKeys.delete(hashKey);
         await this.request("registerCachedExpression", { key: hashKey, expression: params.expression }, 5000);
-        this.registeredExpressionKeys.add(hashKey);
+        this._rememberCachedExpressionKey(hashKey);
         return await this.request(
           "sendCdp",
           {
@@ -285,6 +311,7 @@ export class ExtensionCDPConnection extends EventEmitter {
    */
   constructor(client, browserId) {
     super();
+    this.setMaxListeners(0);
     this.client = client;
     this.browserId = browserId;
     this.isExtension = true;
@@ -392,7 +419,8 @@ export class ExtensionCDPConnection extends EventEmitter {
     return sessionId;
   }
 
-  async send(method, params = {}, sessionId = undefined, timeoutMs = 15000) {
+  async send(method, params = {}, sessionId = undefined, timeoutMs = 15000, sendOptions = {}) {
+    const cache = sendOptions?.cache !== false;
     const rootTabId = ExtensionCDPConnection.parseChromeTabId(sessionId);
     if (rootTabId != null) {
       return await this.client.sendCdpWithCache(
@@ -400,6 +428,7 @@ export class ExtensionCDPConnection extends EventEmitter {
           tabId: rootTabId,
           method,
           params,
+          cache,
         },
         timeoutMs,
       );
@@ -415,6 +444,7 @@ export class ExtensionCDPConnection extends EventEmitter {
           sessionId,
           method,
           params,
+          cache,
         },
         timeoutMs,
       );
@@ -424,9 +454,12 @@ export class ExtensionCDPConnection extends EventEmitter {
     if (params?.targetId) {
       const tid = ExtensionCDPConnection.parseChromeTabId(params.targetId);
       if (tid != null) {
-        return await this.client.sendCdpWithCache({ tabId: tid, method, params }, timeoutMs);
+        return await this.client.sendCdpWithCache({ tabId: tid, method, params, cache }, timeoutMs);
       }
-      return await this.client.sendCdpWithCache({ targetId: params.targetId, sessionId, method, params }, timeoutMs);
+      return await this.client.sendCdpWithCache(
+        { targetId: params.targetId, sessionId, method, params, cache },
+        timeoutMs,
+      );
     }
 
     throw new Error(`ExtensionCDPConnection cannot route '${method}' without tab sessionId`);
@@ -518,7 +551,103 @@ export class ExtensionBridgeManager extends EventEmitter {
       }),
     );
 
+    // Best-effort lightweight metadata refresh so getBridge() ranks live profiles by focus/recency.
+    await Promise.all(
+      this.getConnectedBrowsers().map(async (rec) => {
+        try {
+          const res = await rec.client.request("listAllTabs", {}, 600);
+          if (Array.isArray(res?.tabs)) {
+            this.updateBridgeFocusMetadata(rec, res.tabs, res);
+          }
+        } catch {}
+      }),
+    );
+
     return this.getConnectedBrowsers();
+  }
+
+  _resolveRecord(target) {
+    if (!target) return null;
+    if (typeof target === "string") {
+      return this.bridgesById.get(target) || null;
+    }
+    if (target.client) return target;
+    for (const rec of this.bridgesById.values()) {
+      if (rec.client === target) return rec;
+    }
+    return null;
+  }
+
+  /**
+   * Store summarized window/tab focus metadata on a connected bridge record
+   * so `getBridge()` picks the active/focused profile deterministically.
+   */
+  updateBridgeFocusMetadata(target, tabs = [], meta = null) {
+    const rec = this._resolveRecord(target);
+    if (!rec) return null;
+    const list = Array.isArray(tabs) ? tabs : [];
+    let attachedTabCount = 0;
+    let activeTabCount = 0;
+    let focusedActiveCount = 0;
+    let maxLastAccessed = 0;
+    for (const t of list) {
+      if (t?.attached === true || t?.ownership === "agent") {
+        attachedTabCount += 1;
+      }
+      if (t?.active === true) {
+        activeTabCount += 1;
+        if (t?.windowFocused !== false) {
+          focusedActiveCount += 1;
+        }
+      }
+      const accessed = Number(t?.lastAccessed || 0);
+      if (Number.isFinite(accessed) && accessed > maxLastAccessed) {
+        maxLastAccessed = accessed;
+      }
+    }
+    const summary = {
+      tabCount: list.length,
+      attachedTabCount,
+      activeTabCount,
+      focusedActiveCount,
+      maxLastAccessed,
+      hasFocus: Boolean(meta?.focused || meta?.hasFocus || focusedActiveCount > 0),
+      lastEventAt: rec.client.lastEventAt || 0,
+      updatedAt: Date.now(),
+    };
+    rec.client.focusSummary = summary;
+    return summary;
+  }
+
+  _scoreBridgeRecord(rec) {
+    const fsSummary = rec.client.focusSummary || {};
+    const info = rec.client.info || {};
+    const attached = Number(fsSummary.attachedTabCount || 0);
+    const hasFocus = fsSummary.hasFocus || info.focused ? 1 : 0;
+    const active = Number(fsSummary.activeTabCount || 0);
+    const lastAccessed = Number(fsSummary.maxLastAccessed || 0);
+    const lastEventAt = Number(rec.client.lastEventAt || fsSummary.lastEventAt || 0);
+    const tabCount = Number(fsSummary.tabCount || 0);
+    const pid = Number(rec.client.hostPid || 0);
+    return [
+      attached > 0 ? 1 : 0,
+      attached,
+      hasFocus,
+      active > 0 ? 1 : 0,
+      lastAccessed,
+      lastEventAt,
+      tabCount,
+      pid,
+    ];
+  }
+
+  _compareBridgeRecords(a, b) {
+    const sa = this._scoreBridgeRecord(a);
+    const sb = this._scoreBridgeRecord(b);
+    for (let i = 0; i < sa.length; i += 1) {
+      if (sb[i] !== sa[i]) return sb[i] - sa[i];
+    }
+    return String(a.browserId).localeCompare(String(b.browserId));
   }
 
   _removeEntry(sockPath) {
@@ -542,20 +671,42 @@ export class ExtensionBridgeManager extends EventEmitter {
   }
 
   getBridge(browserIdOrQuery) {
+    const connected = this.getConnectedBrowsers();
+    if (connected.length === 0) return null;
+
     if (!browserIdOrQuery) {
-      return this.getConnectedBrowsers()[0] || null;
+      const sorted = [...connected].sort((a, b) => this._compareBridgeRecords(a, b));
+      return sorted[0] || null;
     }
-    const q = String(browserIdOrQuery).trim().toLowerCase();
-    if (this.bridgesById.has(browserIdOrQuery)) {
-      const exact = this.bridgesById.get(browserIdOrQuery);
+
+    const raw = String(browserIdOrQuery).trim();
+    const q = raw.toLowerCase();
+
+    // Exact PID-suffixed browserId (`ext-chrome-12345`) wins immediately.
+    if (/^ext-[a-z0-9-]+-\d+$/i.test(raw) && this.bridgesById.has(raw)) {
+      const exact = this.bridgesById.get(raw);
       if (exact.client.connected) return exact;
     }
-    for (const rec of this.getConnectedBrowsers()) {
+
+    const matches = connected.filter((rec) => {
+      const id = rec.browserId.toLowerCase();
       const fam = String(rec.client.info?.browserFamily || "").toLowerCase();
       const bName = String(rec.client.info?.browserName || "").toLowerCase();
-      if (rec.browserId.toLowerCase() === q || fam === q || bName.includes(q) || q.includes(fam)) {
-        return rec;
-      }
+      return (
+        id === q ||
+        (fam && (fam === q || `ext-${fam}` === q || q.includes(fam))) ||
+        (bName && bName.includes(q))
+      );
+    });
+
+    if (matches.length > 0) {
+      matches.sort((a, b) => this._compareBridgeRecords(a, b));
+      return matches[0];
+    }
+
+    if (this.bridgesById.has(raw)) {
+      const exact = this.bridgesById.get(raw);
+      if (exact.client.connected) return exact;
     }
     return null;
   }

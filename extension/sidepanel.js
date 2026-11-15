@@ -28,6 +28,7 @@ const state = {
   ],
   running: false,
   activeRequestId: null,
+  managedRequestId: null,
   includeActiveTab: true,
   activeTab: null,
   allTabs: [],
@@ -131,6 +132,7 @@ const toggleActivityStreamBtn = document.getElementById("toggle-activity-stream-
 const inlineActivityDrawer = document.getElementById("inline-activity-drawer");
 const inlineActivityList = document.getElementById("inline-activity-list");
 const clearInlineActivityBtn = document.getElementById("clear-inline-activity-btn");
+const closeAgentTabsBtn = document.getElementById("close-agent-tabs-btn");
 const detachAllBtn = document.getElementById("detach-all-btn");
 
 const recordingBar = document.getElementById("recording-bar");
@@ -969,11 +971,13 @@ function renderBridgeStatus(status) {
   updateGreetingByTime();
 
   const attachedCount = Number(status.attachedTabCount || 0);
+  const scratchCount = Number(status.scratchTabCount || 0);
   const groups = Array.isArray(status.sessionGroups) ? status.sessionGroups : [];
   const isControlling = attachedCount > 0 || groups.length > 0;
+  const showActivityBar = isControlling || scratchCount > 0;
   appShellEl.classList.toggle("is-controlling", isControlling);
 
-  if (isControlling) {
+  if (showActivityBar) {
     desktopActivityBar.classList.remove("hidden");
     const parts = [];
     if (groups.length > 0) {
@@ -982,17 +986,32 @@ function renderBridgeStatus(status) {
     if (attachedCount > 0) {
       parts.push(`${attachedCount} tab${attachedCount > 1 ? "s" : ""} controlled`);
     }
+    if (!isControlling && scratchCount > 0) {
+      parts.push(`${scratchCount} agent tab${scratchCount === 1 ? "" : "s"} open`);
+    }
     desktopActivityText.textContent = parts.join(" · ");
+    detachAllBtn.classList.toggle("hidden", !isControlling);
+    if (closeAgentTabsBtn) {
+      closeAgentTabsBtn.classList.toggle("hidden", scratchCount === 0);
+    }
   } else {
     desktopActivityBar.classList.add("hidden");
     inlineActivityDrawer.classList.add("hidden");
+    if (closeAgentTabsBtn) closeAgentTabsBtn.classList.add("hidden");
   }
 
   if (!online && status.lastNativeError) {
     setupBanner.classList.remove("hidden");
     bannerReconnectBtn.classList.remove("hidden");
     setupBannerTitle.textContent = "Native bridge disconnected";
-    setupBannerDesc.textContent = "Run ./install.sh once if not set up yet, then tap Reconnect.";
+    const extId = globalThis.chrome?.runtime?.id || "";
+    const isOriginMismatch = /forbidden|not found|specified native messaging host/i.test(
+      status.lastNativeError,
+    );
+    setupBannerDesc.textContent =
+      isOriginMismatch && extId
+        ? `${status.lastNativeError} (Extension ID: ${extId}). Re-run ./install.sh or update NativeMessagingHosts, then tap Reconnect.`
+        : `${status.lastNativeError} — run ./install.sh if not set up yet, then tap Reconnect.`;
   } else if (state.agentStatus && state.agentStatus.ok && !state.agentStatus.agyFound) {
     setupBanner.classList.remove("hidden");
     bannerReconnectBtn.classList.add("hidden");
@@ -1197,10 +1216,18 @@ async function openBoundedPagePreview() {
     ctx.text || "(No readable body text extracted — restricted or empty page)";
 }
 
-function updateActiveTabBar(tabs) {
+function updateActiveTabBar(tabs, preferredWindowId = null) {
   state.allTabs = Array.isArray(tabs) ? tabs : [];
+  const winId = preferredWindowId || state.bridgeStatus?.lastFocusedWindowId || null;
+  const isNormalActive = (t) => t.active && !/^(chrome-extension):\/\//i.test(t.url || "");
   const active =
-    state.allTabs.find((t) => t.active && !/^(chrome-extension):\/\//i.test(t.url || "")) ||
+    state.allTabs.find(
+      (t) => isNormalActive(t) && (t.focusedWindow || (winId && t.windowId === winId)),
+    ) ||
+    state.allTabs.find((t) => isNormalActive(t)) ||
+    state.allTabs.find(
+      (t) => t.active && (t.focusedWindow || (winId && t.windowId === winId)),
+    ) ||
     state.allTabs.find((t) => t.active) ||
     null;
   const changedTab = active?.tabId !== state.activeTab?.tabId || active?.url !== state.activeTab?.url;
@@ -1513,20 +1540,57 @@ function createAssistantTurnDOM({
   const toolsStack = document.createElement("div");
   toolsStack.className = "tool-calls-stack";
   const toolNodesById = new Map();
+  const toolDataById = new Map();
+
+  const formatToolDetailsText = (tc) => {
+    const sections = [];
+    const parsedArgs = parseToolArguments(tc);
+    if (parsedArgs !== null && parsedArgs !== undefined) {
+      sections.push(`Input:\n${JSON.stringify(parsedArgs, null, 2)}`);
+    }
+    if (tc?.rawOutput !== undefined && tc?.rawOutput !== null && tc.rawOutput !== "") {
+      const out =
+        typeof tc.rawOutput === "string" ? tc.rawOutput : JSON.stringify(tc.rawOutput, null, 2);
+      sections.push(`Output:\n${out}`);
+    } else if (Array.isArray(tc?.content) && tc.content.length > 0) {
+      const txt = tc.content
+        .map((c) => c?.content?.text || c?.text || (typeof c === "string" ? c : JSON.stringify(c)))
+        .filter(Boolean)
+        .join("\n");
+      if (txt) sections.push(`Output:\n${txt}`);
+    }
+    if (Array.isArray(tc?.locations) && tc.locations.length > 0) {
+      sections.push(
+        `Locations:\n${tc.locations.map((loc) => loc?.path || JSON.stringify(loc)).join("\n")}`,
+      );
+    }
+    const combined = sections.join("\n\n");
+    return combined.length > 4000 ? `${combined.slice(0, 4000)}\n…` : combined;
+  };
 
   const upsertToolCard = (tc) => {
     if (!tc) return;
     const id = tc.toolCallId || `tc-${Math.random()}`;
+    const merged = { ...(toolDataById.get(id) || {}), ...tc };
+    toolDataById.set(id, merged);
     let card = toolNodesById.get(id);
     if (!card) {
       card = document.createElement("div");
       card.className = "tool-card";
-      card.innerHTML = `<span class="tool-indicator">${SVG.spinner}</span><span class="tool-card-title"></span>`;
+      card.dataset.toolCallId = String(id);
+      card.innerHTML = `<div class="tool-card-header"><span class="tool-indicator">${SVG.spinner}</span><span class="tool-card-title"></span><span class="tool-card-chevron hidden">${SVG.chevronDown}</span></div><pre class="tool-card-details hidden"></pre>`;
+      const header = card.querySelector(".tool-card-header");
+      const detailsEl = card.querySelector(".tool-card-details");
+      header.addEventListener("click", () => {
+        if (!detailsEl.textContent) return;
+        const expanded = card.classList.toggle("expanded");
+        detailsEl.classList.toggle("hidden", !expanded);
+      });
       toolNodesById.set(id, card);
       toolsStack.appendChild(card);
     }
-    const isDone = tc.status === "completed";
-    const isFailed = tc.status === "failed";
+    const isDone = merged.status === "completed";
+    const isFailed = merged.status === "failed";
     card.classList.toggle("completed", isDone);
     card.classList.toggle("failed", isFailed);
     card.querySelector(".tool-indicator").innerHTML = isDone
@@ -1534,7 +1598,15 @@ function createAssistantTurnDOM({
       : isFailed
         ? SVG.alertSmall
         : SVG.spinner;
-    card.querySelector(".tool-card-title").textContent = tc.title || tc.name || "Browser action";
+    card.querySelector(".tool-card-title").textContent =
+      merged.title || merged.name || "Browser action";
+    const detailsText = formatToolDetailsText(merged);
+    const detailsEl = card.querySelector(".tool-card-details");
+    const chevronEl = card.querySelector(".tool-card-chevron");
+    detailsEl.textContent = detailsText;
+    const hasDetails = Boolean(detailsText);
+    card.classList.toggle("has-details", hasDetails);
+    chevronEl.classList.toggle("hidden", !hasDetails);
   };
 
   if (Array.isArray(toolCalls)) {
@@ -1637,14 +1709,35 @@ function finalizeAssistantTurnDOM(refs) {
   refs.footer.classList.remove("hidden");
 }
 
-function applyPermissionModeChange(nextMode) {
+function parseToolArguments(toolCall) {
+  if (!toolCall || typeof toolCall !== "object") return null;
+  const raw =
+    toolCall.args ??
+    toolCall.rawInput ??
+    toolCall.input ??
+    toolCall.arguments ??
+    null;
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return { raw: trimmed };
+    }
+  }
+  return typeof raw === "object" ? raw : { value: raw };
+}
+
+async function applyPermissionModeChange(nextMode) {
   state.permissionMode = nextMode;
   updateApprovalUI();
-  sendRuntimeMessage({
+  await sendRuntimeMessage({
     type: "sidepanel:saveSettings",
     settings: { defaultApprovalMode: state.permissionMode },
-  });
-  sendRuntimeMessage({
+  }).catch(() => {});
+  await sendRuntimeMessage({
     type: "sidepanel:setConfig",
     payload: {
       sessionId: state.currentSessionId || null,
@@ -1652,27 +1745,44 @@ function applyPermissionModeChange(nextMode) {
       permissionMode: state.permissionMode,
       autoApprovePermissions: state.permissionMode === "full",
     },
-  });
+  }).catch(() => {});
 }
 
 function renderPermissionRequestCard(refs, payload) {
   if (!refs) return;
   const { permRequestId, toolCall, options } = payload;
+  if (permRequestId && refs.permissionsStack) {
+    const existing = Array.from(refs.permissionsStack.querySelectorAll(".permission-card")).find(
+      (el) => el.dataset.permRequestId === String(permRequestId),
+    );
+    if (existing) return;
+  }
   const card = document.createElement("div");
   card.className = "permission-card";
   if (permRequestId) {
     card.dataset.permRequestId = String(permRequestId);
   }
+  const parsedArgs = parseToolArguments(toolCall);
+  const toolKind = String(toolCall?.name || toolCall?.kind || "").toLowerCase();
   const mcpInnerTool =
-    toolCall?.name === "call_mcp_tool"
-      ? toolCall?.args?.ToolName || toolCall?.args?.toolName || null
+    toolKind === "call_mcp_tool" ||
+    parsedArgs?.ToolName ||
+    parsedArgs?.toolName ||
+    parsedArgs?.tool_name
+      ? parsedArgs?.ToolName || parsedArgs?.toolName || parsedArgs?.tool_name || null
       : null;
-  const displayName = mcpInnerTool || toolCall?.name || "action";
+  const mcpInnerArgs = parsedArgs?.Arguments ?? parsedArgs?.arguments ?? null;
+  const displayName = mcpInnerTool || toolCall?.name || toolCall?.title || "action";
   const toolTitle = toolCall?.title || displayName || "Action";
   const detailText =
-    toolCall?.args?.CommandLine ||
-    (mcpInnerTool && toolCall?.args?.Arguments ? JSON.stringify(toolCall.args.Arguments) : "") ||
-    (toolCall?.args ? JSON.stringify(toolCall.args) : "") ||
+    parsedArgs?.CommandLine ||
+    parsedArgs?.command ||
+    (mcpInnerArgs
+      ? typeof mcpInnerArgs === "string"
+        ? mcpInnerArgs
+        : JSON.stringify(mcpInnerArgs)
+      : "") ||
+    (parsedArgs ? JSON.stringify(parsedArgs) : "") ||
     toolTitle;
 
   card.innerHTML = `
@@ -1719,7 +1829,7 @@ function renderPermissionRequestCard(refs, payload) {
     alwaysBtn.textContent = "Always allow (Full)";
     alwaysBtn.addEventListener("click", async () => {
       card.remove();
-      applyPermissionModeChange("full");
+      await applyPermissionModeChange("full");
       await sendRuntimeMessage({
         type: "sidepanel:respondPermission",
         permRequestId,
@@ -1872,16 +1982,26 @@ async function sendPromptNow(overridePromptText = null, retryContext = null) {
   if (!rawInput) return;
 
   if (!retryContext && rawInput.startsWith("/")) {
-    const token = rawInput.slice(1).split(/\s+/)[0].toLowerCase();
-    const rest = rawInput.slice(1 + token.length).trim();
+    const rawBody = rawInput.slice(1);
+    const spaceIdx = rawBody.search(/\s/);
+    const tokenRaw = spaceIdx === -1 ? rawBody : rawBody.slice(0, spaceIdx);
+    const token = tokenRaw.toLowerCase();
+    const rest = spaceIdx === -1 ? "" : rawBody.slice(spaceIdx).trim();
     const allShortcuts = [...(state.shortcuts.custom || []), ...(state.shortcuts.builtin || [])];
-    const matched = allShortcuts.find((s) => s.command === token);
+    const matched = allShortcuts.find((s) => String(s.command || "").toLowerCase() === token);
     if (matched) {
       if (matched.interactionMode) {
         state.interactionMode = matched.interactionMode;
         updateModeUI();
       }
       rawInput = rest ? `${matched.prompt}\n\nAdditional context: ${rest}` : matched.prompt;
+    } else {
+      const matchedSkill = (state.agySkills || []).find(
+        (sk) => String(sk.name || "").toLowerCase() === token,
+      );
+      if (matchedSkill) {
+        rawInput = rest ? `/${matchedSkill.name} ${rest}` : `/${matchedSkill.name}`;
+      }
     }
   }
 
@@ -1948,7 +2068,9 @@ async function sendPromptNow(overridePromptText = null, retryContext = null) {
   liveAssistantRefs = currentTurnRefs;
 
   const requestId = `ui-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  currentTurnRefs.container.dataset.requestId = requestId;
   state.activeRequestId = requestId;
+  state.managedRequestId = requestId;
   updateRunningUI(true);
 
   try {
@@ -2006,7 +2128,7 @@ async function sendPromptNow(overridePromptText = null, retryContext = null) {
       errDiv.textContent = res?.error || "Request failed.";
       currentTurnRefs.mdBody.innerHTML = "";
       currentTurnRefs.mdBody.appendChild(errDiv);
-      currentTurnRefs.sparkleEl.classList.remove("streaming");
+      finalizeAssistantTurnDOM(currentTurnRefs);
     } else {
       state.currentSessionId = res.sessionId || state.currentSessionId;
       if (res.title) {
@@ -2020,13 +2142,14 @@ async function sendPromptNow(overridePromptText = null, retryContext = null) {
       finalizeAssistantTurnDOM(currentTurnRefs);
     }
   } catch (err) {
-    currentTurnRefs.sparkleEl.classList.remove("streaming");
     currentTurnRefs.mdBody.innerHTML = `<div class="error-bubble">${escapeHtml(
       err?.message || String(err),
     )}</div>`;
+    finalizeAssistantTurnDOM(currentTurnRefs);
   } finally {
     updateRunningUI(false);
     state.activeRequestId = null;
+    state.managedRequestId = null;
     liveAssistantRefs = null;
     scrollToBottom(false);
   }
@@ -2068,6 +2191,18 @@ async function loadChromeSessionIntoView(sessionId) {
   if (sess.interactionMode) {
     state.interactionMode = sess.interactionMode;
     updateModeUI();
+  }
+  if (sess.permissionMode && ["auto", "ask", "full"].includes(sess.permissionMode)) {
+    state.permissionMode = sess.permissionMode;
+    updateApprovalUI();
+    sendRuntimeMessage({
+      type: "sidepanel:setConfig",
+      payload: {
+        sessionId: sess.sessionId,
+        permissionMode: state.permissionMode,
+        autoApprovePermissions: state.permissionMode === "full",
+      },
+    }).catch(() => {});
   }
 
   messagesListEl.innerHTML = "";
@@ -2290,20 +2425,22 @@ function renderSlashPopover(filterText = "") {
       ...s,
       kindLabel: s.interactionMode === "agent" ? "Agent" : "Page",
     })),
-    ...(state.agySkills || []).slice(0, 25).map((sk) => ({
+    ...(state.agySkills || []).map((sk) => ({
       command: sk.name,
       title: sk.name,
       description: sk.description || "",
       isSkill: true,
       kindLabel: "Skill",
     })),
-  ].filter(
-    (item) =>
-      !needle ||
-      item.command.toLowerCase().includes(needle) ||
-      (item.title || "").toLowerCase().includes(needle) ||
-      (item.description || "").toLowerCase().includes(needle),
-  );
+  ]
+    .filter(
+      (item) =>
+        !needle ||
+        String(item.command || "").toLowerCase().includes(needle) ||
+        (item.title || "").toLowerCase().includes(needle) ||
+        (item.description || "").toLowerCase().includes(needle),
+    )
+    .slice(0, 25);
 
   if (combined.length === 0) {
     slashListEl.innerHTML = `<div class="popover-item-sub" style="padding:8px 10px;">No matching shortcuts.</div>`;
@@ -2392,10 +2529,12 @@ function renderTabsPicker(filterText = "") {
     const chromeRow = document.createElement("div");
     chromeRow.className = `popover-item${allSelected ? " selected" : ""}`;
     const bName = state.bridgeStatus?.browserName || "Chrome";
+    const allTabsLabel =
+      bName === "Chrome" ? "@Chrome · All open tabs" : `@${bName} · All open tabs`;
     chromeRow.innerHTML = `
       <span class="popover-item-icon">${allSelected ? SVG.checkSmall : SVG.globeXs}</span>
       <div class="popover-item-main">
-        <div class="popover-item-title">@Chrome · All open tabs</div>
+        <div class="popover-item-title">${escapeHtml(allTabsLabel)}</div>
         <div class="popover-item-sub">Reference ${targetBatch.length} open ${escapeHtml(bName)} tab${
           targetBatch.length === 1 ? "" : "s"
         }</div>
@@ -2506,10 +2645,15 @@ async function startWorkflowRecordingFromUI() {
 }
 
 async function openInDesktopApp(sessionId = state.currentSessionId) {
-  await sendRuntimeMessage({
+  const res = await sendRuntimeMessage({
     type: "sidepanel:openInDesktopApp",
     sessionId,
   });
+  if (res?.ok && res?.cliProjectHint) {
+    showComposerNotice(res.cliProjectHint);
+  } else if (res && !res.ok && res.error) {
+    showComposerNotice(res.error);
+  }
 }
 
 async function refreshTabsList() {
@@ -2549,8 +2693,7 @@ document.addEventListener("click", (e) => {
     !e.target.closest("#model-menu-btn") &&
     !e.target.closest("#settings-btn") &&
     !e.target.closest("#add-menu-btn") &&
-    !e.target.closest("#inspect-active-tab-btn") &&
-    !e.target.closest("#welcome-preview-btn")
+    !e.target.closest("#inspect-active-tab-btn")
   ) {
     closeAllPopovers();
   }
@@ -2707,9 +2850,20 @@ clearInlineActivityBtn.addEventListener("click", clearActivityHandler);
 drawerClearActivityBtn.addEventListener("click", clearActivityHandler);
 
 detachAllBtn.addEventListener("click", async () => {
-  const status = await sendRuntimeMessage({ type: "sidepanel:finishAll" });
+  const status = await sendRuntimeMessage({
+    type: "sidepanel:finishAll",
+    closeScratchTabs: false,
+  });
   renderBridgeStatus(status);
 });
+
+if (closeAgentTabsBtn) {
+  closeAgentTabsBtn.addEventListener("click", async () => {
+    const status = await sendRuntimeMessage({ type: "sidepanel:closeAgentTabs" });
+    renderBridgeStatus(status);
+    refreshTabsList().catch(() => {});
+  });
+}
 
 stopRecordingBtn.addEventListener("click", async () => {
   const res = await sendRuntimeMessage({
@@ -3138,7 +3292,7 @@ promptInput.addEventListener("input", () => {
   syncSendButtonState();
 
   const val = promptInput.value;
-  if (/^\/[a-zA-Z0-9_-]*$/.test(val)) {
+  if (/^\/[^\s]*$/.test(val)) {
     addMenuPopover.classList.add("hidden");
     tabsPopover.classList.add("hidden");
     slashPopover.classList.remove("hidden");
@@ -3149,9 +3303,21 @@ promptInput.addEventListener("input", () => {
 
   const atMatch = /(?:^|\s)@([^\s]*)$/.exec(val);
   if (atMatch) {
+    const filter = atMatch[1] || "";
+    const wasHidden = tabsPopover.classList.contains("hidden");
     addMenuPopover.classList.add("hidden");
     tabsPopover.classList.remove("hidden");
-    renderTabsPicker(atMatch[1] || "");
+    renderTabsPicker(filter);
+    if (wasHidden) {
+      refreshTabsList()
+        .then(() => {
+          if (!tabsPopover.classList.contains("hidden")) {
+            const latestMatch = /(?:^|\s)@([^\s]*)$/.exec(promptInput.value);
+            if (latestMatch) renderTabsPicker(latestMatch[1] || "");
+          }
+        })
+        .catch(() => {});
+    }
   } else {
     tabsPopover.classList.add("hidden");
   }
@@ -3212,65 +3378,198 @@ sendBtn.addEventListener("click", () => {
   }
 });
 
-// Live Runtime Port & Initial Bootstrap
-if (hasExtensionRuntime && chrome.runtime?.connect) {
-  const livePort = chrome.runtime.connect({ name: "ag-sidepanel" });
-  livePort.onMessage.addListener((msg) => {
-    if (!msg || typeof msg !== "object") return;
-    if (msg.type === "sidepanel:bridgeStatus") {
-      renderBridgeStatus(msg.status);
-    } else if (msg.type === "sidepanel:tabsChanged") {
-      refreshTabsList();
-    } else if (msg.type === "sidepanel:agentEvent") {
-      handleIncomingAgentEvent(msg.payload);
-    } else if (msg.type === "sidepanel:sessionsUpdated") {
-      state.sessions = msg.sessions || [];
-      if (!historyDrawer.classList.contains("hidden")) renderHistoryDrawer();
-    } else if (msg.type === "sidepanel:schedulesUpdated") {
-      state.schedules = msg.tasks || [];
-      if (!historyDrawer.classList.contains("hidden") && !drawerPanelSchedules.classList.contains("hidden")) {
-        renderSchedulesDrawer();
+function applyTurnEnded(msg = {}) {
+  if (!msg.requestId) return;
+  if (state.managedRequestId && msg.requestId === state.managedRequestId) return;
+  if (!state.running || state.activeRequestId !== msg.requestId) return;
+  const refs = liveAssistantRefs;
+  if (refs) {
+    if (!msg.ok && msg.error) {
+      const errDiv = document.createElement("div");
+      errDiv.className = "error-bubble";
+      errDiv.textContent = msg.error || "Request failed.";
+      refs.mdBody.innerHTML = "";
+      refs.mdBody.appendChild(errDiv);
+    } else {
+      if (msg.sessionId) state.currentSessionId = msg.sessionId;
+      if (msg.title) {
+        state.sessionTitle = msg.title;
+        headerTitleEl.textContent = msg.title;
       }
-    } else if (msg.type === "sidepanel:sitePermissionsUpdated") {
-      state.sitePermissions = msg.permissions || {};
-      syncSharedPageChipUI();
-      refreshLiveSelectionFromActiveTab();
-      if (!settingsPopover.classList.contains("hidden")) renderSettingsPopover();
-    } else if (msg.type === "sidepanel:settingsUpdated") {
-      state.settings = { ...state.settings, ...(msg.settings || {}) };
-      applyTheme(state.settings.theme);
-      updateWorkspaceBadgeUI();
-    } else if (msg.type === "sidepanel:browserActivity") {
-      state.activityLog = msg.activityLog || [];
-      renderActivityStreamUI();
-    } else if (msg.type === "sidepanel:browserActivityCleared") {
-      state.activityLog = [];
-      renderActivityStreamUI();
-    } else if (msg.type === "sidepanel:recordingUpdated") {
-      renderRecordingUI(msg.recording);
-    } else if (msg.type === "sidepanel:pickerState") {
-      renderPickerUI(msg.picker);
-    } else if (msg.type === "sidepanel:elementPicked") {
-      renderPickerUI(msg.picker || { active: false, tabId: null });
-      if (msg.element && state.pickedElements.length < 8) {
-        state.pickedElements.push({
-          id: `pick-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          ...msg.element,
+      if (!refs.rawText) {
+        refs.mdBody.innerHTML =
+          msg.stopReason === "cancelled" ? `<p><em>Stopped.</em></p>` : `<p><em>Completed.</em></p>`;
+      }
+    }
+    finalizeAssistantTurnDOM(refs);
+  }
+  updateRunningUI(false);
+  state.activeRequestId = null;
+  liveAssistantRefs = null;
+  scrollToBottom(false);
+}
+
+function restoreActiveTurnFromInit(init = {}) {
+  const activeTurns = Array.isArray(init.activeTurns) ? init.activeTurns : [];
+  if (!state.running && activeTurns.length > 0) {
+    const matchingTurn = state.currentSessionId
+      ? activeTurns.find((t) => t.sessionId === state.currentSessionId)
+      : messagesListEl.children.length === 0
+        ? activeTurns[0]
+        : null;
+    if (matchingTurn && matchingTurn.requestId) {
+      state.currentSessionId = matchingTurn.sessionId || state.currentSessionId;
+      if (matchingTurn.title) {
+        state.sessionTitle = matchingTurn.title;
+        headerTitleEl.textContent = matchingTurn.title;
+      }
+      const existingNode = Array.from(messagesListEl.querySelectorAll(".msg-assistant")).find(
+        (el) => el.dataset.requestId === String(matchingTurn.requestId),
+      );
+      if (!existingNode) {
+        if (messagesListEl.children.length === 0 && matchingTurn.userText) {
+          appendUserMessageDOM(matchingTurn.userText, []);
+        }
+        const turnRefs = createAssistantTurnDOM({
+          thoughts: matchingTurn.thoughts || "",
+          toolCalls: matchingTurn.toolCalls || [],
+          text: matchingTurn.text || "",
+          userPromptForShortcut: matchingTurn.userText || "",
+          streaming: true,
         });
-        renderAttachmentChips();
-        syncSendButtonState();
-        promptInput.focus();
+        turnRefs.container.dataset.requestId = String(matchingTurn.requestId);
+        liveAssistantRefs = turnRefs;
       }
-    } else if (msg.type === "sidepanel:quoteSelection" && msg.selectionText) {
-      const activeHost = parseHost(state.activeTab?.url || "");
-      if (activeHost && getPolicyForHost(activeHost) === "block") return;
-      state.dismissedSelectionText = "";
-      state.liveSelection = String(msg.selectionText).trim();
-      syncSelectionChipUI();
+      state.activeRequestId = matchingTurn.requestId;
+      updateRunningUI(true);
+    }
+  }
+
+  const pendingPermissions = Array.isArray(init.pendingPermissions) ? init.pendingPermissions : [];
+  if (pendingPermissions.length > 0 && liveAssistantRefs) {
+    for (const perm of pendingPermissions) {
+      if (!perm?.requestId || perm.requestId === state.activeRequestId) {
+        renderPermissionRequestCard(liveAssistantRefs, perm);
+      }
+    }
+  }
+}
+
+function syncFromInitSnapshot(init) {
+  if (!init?.ok) return;
+  state.sessions = init.sessions || [];
+  state.shortcuts = init.shortcuts || { builtin: [], custom: [] };
+  state.schedules = init.schedules || [];
+  state.sitePermissions = init.sitePermissions || {};
+  if (init.settings) {
+    state.settings = { ...state.settings, ...init.settings };
+    state.permissionMode = state.settings.defaultApprovalMode || "auto";
+  }
+  state.activityLog = init.activityLog || [];
+  state.bridgeStatus = init.bridgeStatus || state.bridgeStatus;
+  applyTheme(state.settings.theme);
+  updateWorkspaceBadgeUI();
+  updateApprovalUI();
+  renderActivityStreamUI();
+  renderRecordingUI(init.recording);
+  renderPickerUI(init.picker);
+  updateActiveTabBar(init.tabs || [], init.bridgeStatus?.lastFocusedWindowId || null);
+  populateAgentCatalog(init.agentStatus);
+  renderBridgeStatus(init.bridgeStatus);
+  restoreActiveTurnFromInit(init);
+}
+
+// Live Runtime Port & Initial Bootstrap
+let livePort = null;
+let reconnectPortTimer = null;
+let reconnectBackoffMs = 1000;
+
+function handleLivePortMessage(msg) {
+  if (!msg || typeof msg !== "object") return;
+  reconnectBackoffMs = 1000;
+  if (msg.type === "sidepanel:bridgeStatus") {
+    renderBridgeStatus(msg.status);
+  } else if (msg.type === "sidepanel:tabsChanged") {
+    refreshTabsList();
+  } else if (msg.type === "sidepanel:agentEvent") {
+    handleIncomingAgentEvent(msg.payload);
+  } else if (msg.type === "sidepanel:turnEnded") {
+    applyTurnEnded(msg);
+  } else if (msg.type === "sidepanel:sessionsUpdated") {
+    state.sessions = msg.sessions || [];
+    if (!historyDrawer.classList.contains("hidden")) renderHistoryDrawer();
+  } else if (msg.type === "sidepanel:schedulesUpdated") {
+    state.schedules = msg.tasks || [];
+    if (!historyDrawer.classList.contains("hidden") && !drawerPanelSchedules.classList.contains("hidden")) {
+      renderSchedulesDrawer();
+    }
+  } else if (msg.type === "sidepanel:sitePermissionsUpdated") {
+    state.sitePermissions = msg.permissions || {};
+    syncSharedPageChipUI();
+    refreshLiveSelectionFromActiveTab();
+    if (!settingsPopover.classList.contains("hidden")) renderSettingsPopover();
+  } else if (msg.type === "sidepanel:settingsUpdated") {
+    state.settings = { ...state.settings, ...(msg.settings || {}) };
+    applyTheme(state.settings.theme);
+    updateWorkspaceBadgeUI();
+  } else if (msg.type === "sidepanel:browserActivity") {
+    state.activityLog = msg.activityLog || [];
+    renderActivityStreamUI();
+  } else if (msg.type === "sidepanel:browserActivityCleared") {
+    state.activityLog = [];
+    renderActivityStreamUI();
+  } else if (msg.type === "sidepanel:recordingUpdated") {
+    renderRecordingUI(msg.recording);
+  } else if (msg.type === "sidepanel:pickerState") {
+    renderPickerUI(msg.picker);
+  } else if (msg.type === "sidepanel:elementPicked") {
+    renderPickerUI(msg.picker || { active: false, tabId: null });
+    if (msg.element && state.pickedElements.length < 8) {
+      state.pickedElements.push({
+        id: `pick-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        ...msg.element,
+      });
+      renderAttachmentChips();
+      syncSendButtonState();
       promptInput.focus();
     }
-  });
+  } else if (msg.type === "sidepanel:quoteSelection" && msg.selectionText) {
+    const activeHost = parseHost(state.activeTab?.url || "");
+    if (activeHost && getPolicyForHost(activeHost) === "block") return;
+    state.dismissedSelectionText = "";
+    state.liveSelection = String(msg.selectionText).trim();
+    syncSelectionChipUI();
+    promptInput.focus();
+  }
 }
+
+function connectLivePort() {
+  if (!hasExtensionRuntime || !chrome.runtime?.connect || livePort) return;
+  try {
+    const port = chrome.runtime.connect({ name: "ag-sidepanel" });
+    livePort = port;
+    port.onMessage.addListener(handleLivePortMessage);
+    port.onDisconnect.addListener(() => {
+      if (livePort === port) livePort = null;
+      if (reconnectPortTimer) return;
+      const delay = reconnectBackoffMs;
+      reconnectBackoffMs = Math.min(8000, reconnectBackoffMs * 2);
+      reconnectPortTimer = setTimeout(async () => {
+        reconnectPortTimer = null;
+        connectLivePort();
+        try {
+          const init = await sendRuntimeMessage({ type: "sidepanel:init" });
+          if (init?.ok) {
+            reconnectBackoffMs = 1000;
+            syncFromInitSnapshot(init);
+          }
+        } catch {}
+      }, delay);
+    });
+  } catch {}
+}
+
+connectLivePort();
 
 (async function bootstrap() {
   applyTheme("system");
@@ -3283,24 +3582,8 @@ if (hasExtensionRuntime && chrome.runtime?.connect) {
   try {
     const init = await sendRuntimeMessage({ type: "sidepanel:init" });
     if (init?.ok) {
-      state.sessions = init.sessions || [];
-      state.shortcuts = init.shortcuts || { builtin: [], custom: [] };
-      state.schedules = init.schedules || [];
-      state.sitePermissions = init.sitePermissions || {};
-      if (init.settings) {
-        state.settings = { ...state.settings, ...init.settings };
-        state.permissionMode = state.settings.defaultApprovalMode || "auto";
-      }
-      state.activityLog = init.activityLog || [];
-      applyTheme(state.settings.theme);
-      updateWorkspaceBadgeUI();
-      updateApprovalUI();
-      renderActivityStreamUI();
-      renderRecordingUI(init.recording);
-      renderPickerUI(init.picker);
-      updateActiveTabBar(init.tabs || []);
-      populateAgentCatalog(init.agentStatus);
-      renderBridgeStatus(init.bridgeStatus);
+      reconnectBackoffMs = 1000;
+      syncFromInitSnapshot(init);
     }
   } catch (err) {
     renderBridgeStatus({

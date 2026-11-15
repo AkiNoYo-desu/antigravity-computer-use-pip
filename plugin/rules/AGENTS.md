@@ -1,16 +1,31 @@
-# Antigravity Computer Control Routing Rules
+# Computer-Use MCP Routing & Operating Rules
 
-Whenever a task involves inspecting, clicking, typing, pasting, dragging, scrolling, capturing screenshots, arranging windows, or automating **any macOS desktop application** or **live browser tab** (Brave, Chrome, Edge, Arc, Vivaldi, Opera, Safari, or background Chromium):
+Use the **`computer-use`** MCP server for macOS desktop automation, Safari control, user-open Chrome/Brave/Edge tabs (Extension CDP / Tab Groups / Chrome Side Panel), virtual cursor overlays, and combined desktop + browser tasks.
 
-1. **Always use the `computer-use` MCP server tools** (`get_state`, `get_window_state`, `window_action`, `manage_windows`, `launch_app`, `browser_list`, `browser_open_tab`, `browser_tab_state`, `browser_tab_action`, `browser_manage`, `cursor_control`, `batch_execute`, `js`).
-   - For lazy-loaded `computer-use` tools, read the schema under `<appDataDir>/mcp/computer-use/<tool>.json` first, then invoke via `call_mcp_tool(ServerName: "computer-use", ...)`.
-2. **Load the matching skill before complex workflows**:
-   - Read the `computer-use` skill (`skills/computer-use/SKILL.md`) for macOS apps, multi-window layouts, 1:1 coordinate vision, `batch_execute`, and persistent `js` (`cua_repl`) orchestration.
-   - Read the `browser-control` skill (`skills/browser-control/SKILL.md`) for live Brave/Chrome Extension CDP control, color-coded Tab Groups, Two-Tier file uploads, downloads, JS dialogs, console/network/cookie inspection, and session cleanup.
-3. **Never improvise brittle workarounds**:
-   - Never shell out to raw `osascript`, `cliclick`, `screencapture`, or Python `pyautogui` to click UI controls or hijack the user's physical mouse cursor or system clipboard.
-   - Prefer `element_index` (`[1]`, `[2]`, ...) from `get_window_state` / `browser_tab_state` for non-intrusive background control; use `[x, y]` coordinates when targeting canvas/custom controls in 1:1 window/viewport space.
-4. **Respect browser ownership & safety handoff**:
-   - Never close or regroup a user's personal tabs unless explicitly asked; `computer-use` claims existing tabs in-place and places agent-created tabs inside a dedicated Tab Group.
-   - If `[HANDOFF REQUIRED: Anti-bot/CAPTCHA challenge detected ...]` appears or a login/2FA wall requires human input, **stop immediately** — never attempt to solve or bypass a CAPTCHA. Call `browser_manage(action: "mark_tab", tab_id: ..., status: "handoff")` and ask the user to complete it.
-   - Call `browser_manage(action: "finalize_session")` when finished with browser research so unmarked scratch tabs close and Chrome/Brave's debugging banner detaches cleanly.
+## Tool Disambiguation & Subagent Rules
+
+- **`computer-use` vs built-in `browser` subagent / `chrome-devtools` MCP**:
+  - Prefer **`computer-use`** whenever acting on the **user's live Chrome/Brave/Edge session**, **Side Panel `ext-tab-<id>` tabs**, **Safari**, **native macOS apps/windows**, **virtual cursor overlays**, or **multi-app workflows**.
+  - Antigravity's built-in **`browser` subagent** opens an isolated headless browser profile without the user's logins or Extension Tab Groups; `chrome-devtools` targets raw `--remote-debugging-port` pages only. Do not route user-tab or desktop tasks to them.
+- **Subagent MCP inheritance**: Standard subagents do **not** inherit MCP tools. Run `computer-use` tools in the main session, or spawn subagents with `EnableMCPTools: true` in `define_subagent`.
+
+## Discovery Mode: Desktop / `agy` CLI vs Chrome Side Panel
+
+- **Antigravity Desktop & `agy` CLI (lazy MCP via `call_mcp_tool`)**:
+  - Prefer **`js`** (persistent `cua_repl`; the first `cua.getState()`, `cua.getApp()`, `cua.getTab()`, or `cua.getBrowser()` emits `[cua_repl API quickstart]` inline) or **`batch_execute`** to minimize sequential `call_mcp_tool` approvals.
+  - When inspecting schemas under `<appDataDir>/mcp/computer-use/`, read **`instructions.md`** or ONLY the **one** `<tool>.json` you need—do not inspect all 17 JSON files.
+- **Antigravity Chrome Side Panel**:
+  - All 17 tools are already bound directly—call them without reading `<tool>.json`.
+  - Pass Side Panel tab IDs formatted as **`ext-tab-<id>`** directly into `browser_tab_state`, `browser_tab_action`, `browser_manage`, and `cursor_control`.
+
+## All 17 `computer-use` Tools
+
+- **State & macOS Apps/Windows**: `get_state`, `list_apps`, `launch_app`, `list_windows`, `manage_windows`, `get_window_state`, `window_action`, `permissions`
+- **Browsers**: `browser_list`, `browser_open_tab`, `browser_tab_state`, `browser_tab_action`, `browser_manage`
+- **Cursor, Batch & REPL**: `cursor_control`, `batch_execute`, `js`, `js_reset`
+
+## Core Safety & Runtime Behavior
+
+- **Focus & cursor**: `window_action` AX element actions run in the background without moving your physical cursor; occluded windows raise (`kAXRaiseAction`) on coordinate fallback, and coordinate HID clicks/scrolls/drags briefly warp & restore the physical cursor (`CGWarpMouseCursorPosition`). Browser `Extension CDP` / `iab` actions operate in the background (`format="md"` renders real Markdown rich paste).
+- **Guardrails & handoff**: CAPTCHA/anti-bot pages actively block automated click/type/fill/key calls (`[HANDOFF REQUIRED: ...]`) so the user can take over cleanly (`Take control` / `[Antigravity · Take Over]`). Never read or upload sensitive directories/cookie stores; call `browser_manage` (`action: "finalize_session"`) before finishing browser sessions to close scratch tabs and detach debuggers.
+- **Installed skills**: Read installed skill **`computer-use`** for macOS AX desktop, `cua_repl` (`js`), and multi-window workflows; read **`browser-control`** for Side Panel `ext-tab-<id>`, Playwright-parity locators, Tab Groups, downloads/uploads, and session cleanup.

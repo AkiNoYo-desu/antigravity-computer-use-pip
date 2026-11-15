@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -8,6 +9,55 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 const HELPER_BIN = path.join(PROJECT_ROOT, "bin", "mac-cua-helper");
 const HELPER_SRC = path.join(PROJECT_ROOT, "native", "MacCUAHelper.swift");
+
+let primaryHelperActive = false;
+let tempHelperSeq = 0;
+
+/**
+ * macOS `replayd` keys ScreenCaptureKit clients by `executablePath` when a CLI
+ * helper has no bundle ID, causing concurrent `mac-cua-helper` processes (e.g.
+ * an active IDE MCP server + a test run) to invalidate each other's XPC
+ * connections. When another instance is already running, spawn an ephemeral
+ * copy with a unique executable path so neither disrupts the other.
+ */
+function acquireSpawnBinary() {
+  const existing = primaryHelperActive
+    ? true
+    : spawnSync("pgrep", ["-x", "mac-cua-helper"], { timeout: 1500 }).status === 0;
+  if (!existing) {
+    primaryHelperActive = true;
+    return {
+      execPath: HELPER_BIN,
+      release: () => {
+        primaryHelperActive = false;
+      },
+    };
+  }
+
+  const tempBin = path.join(
+    os.tmpdir(),
+    `mac-cua-helper-${process.pid}-${++tempHelperSeq}`
+  );
+  try {
+    fs.copyFileSync(HELPER_BIN, tempBin);
+    fs.chmodSync(tempBin, 0o755);
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      process.removeListener("exit", cleanup);
+      try {
+        fs.unlinkSync(tempBin);
+      } catch {
+        // Ignore cleanup errors if already removed
+      }
+    };
+    process.once("exit", cleanup);
+    return { execPath: tempBin, release: cleanup };
+  } catch {
+    return { execPath: HELPER_BIN, release: null };
+  }
+}
 
 export class MacBridge {
   /**
@@ -43,7 +93,7 @@ export class MacBridge {
       fs.mkdirSync(path.dirname(HELPER_BIN), { recursive: true });
       const res = spawnSync(
         "swiftc",
-        ["-O", "-swift-version", "5", "-parse-as-library", HELPER_SRC, "-o", HELPER_BIN],
+        ["-O", "-swift-version", "5", "-parse-as-library", "-framework", "IOKit", HELPER_SRC, "-o", HELPER_BIN],
         { encoding: "utf8", timeout: 90000 },
       );
       if (res.status !== 0 && !fs.existsSync(HELPER_BIN)) {
@@ -51,6 +101,11 @@ export class MacBridge {
           `Failed to compile MacCUAHelper.swift: ${res.stderr || res.error?.message || "swiftc failed (install Xcode Command Line Tools via: xcode-select --install)"}`,
         );
       }
+      try {
+        fs.chmodSync(HELPER_BIN, 0o755);
+        spawnSync("xattr", ["-dr", "com.apple.quarantine", HELPER_BIN], { timeout: 3000 });
+        spawnSync("codesign", ["--force", "--sign", "-", HELPER_BIN], { timeout: 5000 });
+      } catch {}
     }
 
     try {
@@ -64,9 +119,16 @@ export class MacBridge {
       return this.proc;
     }
     this.ensureBinary();
-    const child = spawn(HELPER_BIN, [], {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    const { execPath, release } = acquireSpawnBinary();
+    let child;
+    try {
+      child = spawn(execPath, [], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (err) {
+      release?.();
+      throw err;
+    }
     this.proc = child;
 
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -93,6 +155,7 @@ export class MacBridge {
     });
 
     const onExit = (errOrCode) => {
+      release?.();
       if (this.proc === child) {
         this.proc = null;
       }

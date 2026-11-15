@@ -11,9 +11,11 @@ import {
   buildAppendUploadChunkExpr,
   buildBrowserCursorOverlayExpr,
   buildCommitDataTransferUploadExpr,
+  buildDomSnapshotExpr,
   buildGetActiveElementAnchorExpr,
   buildGetBrowserCursorStateExpr,
   buildInitUploadStagingExpr,
+  buildLocatorPipelineExpr,
   buildPasteExpr,
   buildPrepareBrowserCursorForScreenshotExpr,
   buildPrepareElementExpr,
@@ -25,8 +27,14 @@ import {
   buildSetValueExpr,
 } from "./browser-ax.mjs";
 import { ExtensionBridgeManager, ExtensionCDPConnection } from "./extension-bridge.mjs";
-import { CDP_MODIFIER_BITS, parseCDPKeyChord } from "./keys.mjs";
-import { assertSafeBrowserUrl, detectCaptchaChallenge } from "./safety-policy.mjs";
+import { CDP_MODIFIER_BITS, hasCDPModifier, parseCDPKeyChord } from "./keys.mjs";
+import {
+  CAPTCHA_HANDOFF_BANNER,
+  assertSafeBrowserUrl,
+  assertSafeUploadPath,
+  checkBrowserUrlSafety,
+  detectCaptchaChallenge,
+} from "./safety-policy.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -34,6 +42,292 @@ const PROJECT_ROOT = path.resolve(__dirname, "..");
 const PROFILES_DIR = path.join(PROJECT_ROOT, ".browser-profiles");
 const DEFAULT_DOWNLOAD_DIR = path.join(os.tmpdir(), "antigravity-downloads");
 const RING_BUFFER_LIMIT = 500;
+
+function resolveViewportScrollAnchor(anchor) {
+  const vw = Number(anchor?.viewport?.width ?? anchor?.viewportWidth);
+  const vh = Number(anchor?.viewport?.height ?? anchor?.viewportHeight);
+  return {
+    x: Number.isFinite(vw) && vw > 0 ? Math.round(vw / 2) : 640,
+    y: Number.isFinite(vh) && vh > 0 ? Math.round(vh / 2) : 400,
+  };
+}
+
+function parseLocatorTargetToSteps(target) {
+  const s = String(target ?? "").trim();
+  if (!s) throw new TypeError("Locator selector must be a non-empty string");
+  if (s.startsWith("text=")) {
+    return [{ kind: "text", text: s.slice(5).trim(), exact: false }];
+  }
+  if (s.startsWith("role=")) {
+    return [{ kind: "role", role: s.slice(5).trim(), exact: false }];
+  }
+  if (s.startsWith("label=")) {
+    return [{ kind: "label", text: s.slice(6).trim(), exact: false }];
+  }
+  if (s.startsWith("placeholder=")) {
+    return [{ kind: "placeholder", text: s.slice(12).trim(), exact: false }];
+  }
+  if (s.startsWith("testid=")) {
+    return [{ kind: "testid", testId: s.slice(7).trim(), exact: true }];
+  }
+  return [{ kind: "css", selector: s }];
+}
+
+async function assertControllerPostNavigationSafety(tabCtrl, resetFn) {
+  let liveUrl = "";
+  try {
+    const meta = await tabCtrl.getMetadata();
+    liveUrl = meta?.url || "";
+  } catch {}
+  if (!liveUrl && typeof tabCtrl.evaluate === "function") {
+    liveUrl = await tabCtrl.evaluate("typeof location !== 'undefined' ? location.href : ''").catch(() => "");
+  }
+  if (!liveUrl) {
+    liveUrl = tabCtrl.cachedMeta?.url || "";
+  }
+  const check = checkBrowserUrlSafety(liveUrl);
+  if (!check.safe) {
+    const msg = `Blocked unsafe post-navigation URL (${liveUrl}): ${check.reason}`;
+    tabCtrl._unsafeNavigationError = msg;
+    if (typeof resetFn === "function") {
+      await resetFn().catch(() => {});
+    }
+    throw new Error(msg);
+  }
+  tabCtrl._unsafeNavigationError = null;
+}
+
+async function assertControllerInteractionAllowed(tabCtrl, actionName) {
+  if (tabCtrl._unsafeNavigationError) {
+    throw new Error(tabCtrl._unsafeNavigationError);
+  }
+  const cachedCheck = checkBrowserUrlSafety(tabCtrl.cachedMeta?.url || "");
+  if (!cachedCheck.safe) {
+    throw new Error(`Blocked unsafe URL (${tabCtrl.cachedMeta.url}): ${cachedCheck.reason}`);
+  }
+  const activeCaptcha = tabCtrl._activeCaptchaState;
+  const cachedUrlCaptcha = detectCaptchaChallenge({ url: tabCtrl.cachedMeta?.url || "" });
+  if (activeCaptcha?.detected || cachedUrlCaptcha.detected) {
+    let curUrl = tabCtrl.cachedMeta?.url || "";
+    try {
+      const meta = await tabCtrl.getMetadata();
+      if (meta?.url) curUrl = meta.url;
+    } catch {}
+    const curUrlCheck = checkBrowserUrlSafety(curUrl);
+    if (!curUrlCheck.safe) {
+      throw new Error(`Blocked unsafe URL (${curUrl}): ${curUrlCheck.reason}`);
+    }
+    const stillSameChallengeUrl =
+      !activeCaptcha?.url ||
+      !curUrl ||
+      curUrl === activeCaptcha.url ||
+      detectCaptchaChallenge({ url: curUrl }).detected;
+    if (stillSameChallengeUrl) {
+      const providers = activeCaptcha?.providers?.length
+        ? activeCaptcha.providers
+        : cachedUrlCaptcha.providers;
+      throw new Error(
+        `${CAPTCHA_HANDOFF_BANNER} (providers: ${providers.join(", ") || "anti-bot"}; blocked '${actionName}' on ${curUrl || "active challenge page"})`,
+      );
+    }
+    tabCtrl._activeCaptchaState = { detected: false, url: "", providers: [] };
+  }
+}
+
+function createTabLocator(tabCtrl, steps = [], frameWrapper = null) {
+  const runPipeline = async (opSpec) => {
+    const expr = buildLocatorPipelineExpr(steps, opSpec);
+    if (frameWrapper) {
+      const { resolved, value } = await frameWrapper.evalInFrame(expr);
+      return { resolved, res: value };
+    }
+    const res = await tabCtrl.evaluate(expr);
+    return { resolved: null, res };
+  };
+
+  const toCoords = (resolved, prep) => {
+    if (!frameWrapper) {
+      return { x: prep.x, y: prep.y, rect: prep.rect ?? null };
+    }
+    return frameWrapper.mapPoint(resolved, prep);
+  };
+
+  const withStep = (step) => createTabLocator(tabCtrl, [...steps, step], frameWrapper);
+
+  return {
+    locator(subSelector) {
+      return createTabLocator(tabCtrl, [...steps, ...parseLocatorTargetToSteps(subSelector)], frameWrapper);
+    },
+    getByRole(role, opts = {}) {
+      return withStep({ kind: "role", role, name: opts.name ?? null, exact: Boolean(opts.exact) });
+    },
+    getByText(text, opts = {}) {
+      return withStep({ kind: "text", text, exact: Boolean(opts.exact) });
+    },
+    getByLabel(text, opts = {}) {
+      return withStep({ kind: "label", text, exact: Boolean(opts.exact) });
+    },
+    getByPlaceholder(text, opts = {}) {
+      return withStep({ kind: "placeholder", text, exact: Boolean(opts.exact) });
+    },
+    getByTestId(testId, opts = {}) {
+      return withStep({ kind: "testid", testId, exact: opts.exact !== false });
+    },
+    first() {
+      return withStep({ kind: "first" });
+    },
+    last() {
+      return withStep({ kind: "last" });
+    },
+    nth(index) {
+      return withStep({ kind: "nth", index: Number(index) || 0 });
+    },
+    filter(opts = {}) {
+      return withStep({
+        kind: "filter",
+        hasText: opts.hasText ?? null,
+        hasNotText: opts.hasNotText ?? null,
+        exact: Boolean(opts.exact),
+      });
+    },
+    async click(opts = {}) {
+      await assertControllerInteractionAllowed(tabCtrl, "click");
+      const { resolved, res } = await runPipeline({ op: "prepare", focus: false });
+      if (!res?.ok) throw new Error(res?.error || "Locator click failed to resolve element");
+      const pt = toCoords(resolved, res);
+      return tabCtrl.click([pt.x, pt.y], { ...opts, rect: pt.rect });
+    },
+    async hover(opts = {}) {
+      const { resolved, res } = await runPipeline({ op: "prepare", focus: false });
+      if (!res?.ok) throw new Error(res?.error || "Locator hover failed to resolve element");
+      const pt = toCoords(resolved, res);
+      return tabCtrl.hover([pt.x, pt.y], { ...opts, rect: pt.rect });
+    },
+    async fill(value, opts = {}) {
+      await assertControllerInteractionAllowed(tabCtrl, "fill");
+      const { resolved, res } = await runPipeline({ op: "prepare", focus: true, storeTempId: -1 });
+      if (!res?.ok) throw new Error(res?.error || "Locator fill failed to resolve element");
+      if (frameWrapper) {
+        const { value: setRes } = await frameWrapper.evalInFrame(buildSetValueExpr(-1, value));
+        if (!setRes?.ok) throw new Error(setRes?.error || "Frame locator fill failed");
+        const pt = toCoords(resolved, setRes);
+        if (opts.showCursor !== false && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+          await tabCtrl.showVirtualCursor(
+            { x: pt.x, y: pt.y, rect: pt.rect, effectOnly: true, ripple: Boolean(opts.ripple) },
+            { showCursor: opts.showCursor },
+          );
+        }
+        return setRes;
+      }
+      return tabCtrl.setValue(-1, value, opts);
+    },
+    async setInputFiles(files, opts = {}) {
+      if (frameWrapper) {
+        if (typeof tabCtrl.uploadFiles !== "function") {
+          throw new Error("uploadFiles not supported on this tab controller");
+        }
+        const cssStep = steps.find((st) => st.kind === "css");
+        if (!cssStep) throw new Error("Frame upload requires a CSS selector locator");
+        return tabCtrl.uploadFiles(cssStep.selector, files, opts);
+      }
+      if (typeof tabCtrl.uploadFiles !== "function") {
+        throw new Error("setInputFiles is not supported on AppleEvents fallback tabs");
+      }
+      const { res } = await runPipeline({ op: "prepare", focus: false, storeTempId: -1 });
+      if (!res?.ok) throw new Error(res?.error || "Locator setInputFiles failed to resolve element");
+      return tabCtrl.uploadFiles(-1, files, opts);
+    },
+    async type(text, opts = {}) {
+      await assertControllerInteractionAllowed(tabCtrl, "type");
+      const { resolved, res } = await runPipeline({ op: "prepare", focus: true, storeTempId: -1 });
+      if (!res?.ok) throw new Error(res?.error || "Locator type failed to resolve element");
+      const pt = toCoords(resolved, res);
+      await tabCtrl.glideCursorTo({ x: pt.x, y: pt.y, rect: pt.rect }, { showCursor: opts.showCursor });
+      return tabCtrl.typeText(null, text, opts);
+    },
+    async press(key, opts = {}) {
+      await assertControllerInteractionAllowed(tabCtrl, "press");
+      const { resolved, res } = await runPipeline({ op: "prepare", focus: true, storeTempId: -1 });
+      if (!res?.ok) throw new Error(res?.error || "Locator press failed to resolve element");
+      const pt = toCoords(resolved, res);
+      await tabCtrl.glideCursorTo({ x: pt.x, y: pt.y, rect: pt.rect }, { showCursor: opts.showCursor });
+      return tabCtrl.pressKey(null, key, opts);
+    },
+    async selectOption(values, opts = {}) {
+      await assertControllerInteractionAllowed(tabCtrl, "selectOption");
+      const { resolved, res } = await runPipeline({ op: "selectOption", values });
+      if (!res?.ok) throw new Error(res?.error || "Locator selectOption failed");
+      const pt = toCoords(resolved, res);
+      if (opts.showCursor !== false && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+        await tabCtrl.showVirtualCursor(
+          { x: pt.x, y: pt.y, rect: pt.rect, effectOnly: true, ripple: Boolean(opts.ripple) },
+          { showCursor: opts.showCursor },
+        );
+      }
+      return res.selectedValues;
+    },
+    async setChecked(checked, opts = {}) {
+      await assertControllerInteractionAllowed(tabCtrl, checked ? "check" : "uncheck");
+      const { resolved, res } = await runPipeline({ op: "setChecked", checked: Boolean(checked) });
+      if (!res?.ok) throw new Error(res?.error || "Locator setChecked failed");
+      if (res.needsClick) {
+        const pt = toCoords(resolved, res);
+        await tabCtrl.click([pt.x, pt.y], { ...opts, rect: pt.rect });
+      }
+      return Boolean(checked);
+    },
+    check(opts = {}) {
+      return this.setChecked(true, opts);
+    },
+    uncheck(opts = {}) {
+      return this.setChecked(false, opts);
+    },
+    async textContent() {
+      const { res } = await runPipeline({ op: "textContent" });
+      if (!res?.ok) return null;
+      return res.value ?? null;
+    },
+    async innerText() {
+      const { res } = await runPipeline({ op: "innerText" });
+      if (!res?.ok) return null;
+      return res.value ?? null;
+    },
+    async getAttribute(attr) {
+      const { res } = await runPipeline({ op: "getAttribute", name: String(attr) });
+      if (!res?.ok) return null;
+      return res.value ?? null;
+    },
+    async inputValue() {
+      const { res } = await runPipeline({ op: "inputValue" });
+      if (!res?.ok) throw new Error(res?.error || "Locator inputValue failed to resolve element");
+      return res.value ?? "";
+    },
+    async count() {
+      const { res } = await runPipeline({ op: "count" });
+      return Number(res?.count ?? 0);
+    },
+    async isVisible() {
+      const { res } = await runPipeline({ op: "isVisible" });
+      return Boolean(res?.visible);
+    },
+    async isChecked() {
+      const { res } = await runPipeline({ op: "isChecked" });
+      if (!res?.ok) throw new Error(res?.error || "Locator isChecked failed to resolve element");
+      return Boolean(res.checked);
+    },
+    async waitFor(opts = {}) {
+      const timeoutMs = Number(opts.timeout ?? 8000);
+      const state = opts.state || "visible";
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        const { res } = await runPipeline({ op: "checkWait", state }).catch(() => ({ res: null }));
+        if (res?.satisfied) return true;
+        await sleep(100);
+      }
+      throw new Error(`Timed out waiting ${timeoutMs}ms for locator state "${state}"`);
+    },
+  };
+}
 
 const MIME_BY_EXT = {
   ".txt": "text/plain",
@@ -152,6 +446,7 @@ export class CDPMultiplexConnection extends EventEmitter {
    */
   constructor(wsUrl, opts = {}) {
     super();
+    this.setMaxListeners(0);
     this.wsUrl = wsUrl;
     this.isExtension = false;
     this.downloadDir = opts.downloadDir || DEFAULT_DOWNLOAD_DIR;
@@ -473,6 +768,9 @@ export class CDPTabController {
     this.childFrames = new Map();
     this.takenOverByUser = false;
     this._activeIndicatorInjected = false;
+    this._activeCaptchaState = { detected: false, url: "", providers: [] };
+    this._unsafeNavigationError = null;
+    this._disposed = false;
 
     this._boundCdpEvent = (ev) => this._handleConnEvent(ev);
     this._boundCdpDetached = (ev) => this._handleConnDetached(ev);
@@ -529,6 +827,20 @@ export class CDPTabController {
     }
 
     if (method === "Page.loadEventFired" || (method === "Page.frameNavigated" && !params.frame?.parentId)) {
+      if (method === "Page.frameNavigated" && params.frame?.url) {
+        const nextUrl = String(params.frame.url);
+        this.cachedMeta.url = nextUrl;
+        if (this._activeCaptchaState?.url && nextUrl !== this._activeCaptchaState.url) {
+          this._activeCaptchaState = { detected: false, url: "", providers: [] };
+        }
+        const navSafety = checkBrowserUrlSafety(nextUrl);
+        if (!navSafety.safe) {
+          this._unsafeNavigationError = `Blocked unsafe navigation URL (${nextUrl}): ${navSafety.reason}`;
+          this._resetUnsafeTabToBlank().catch(() => {});
+          return;
+        }
+        this._unsafeNavigationError = null;
+      }
       if (this.conn.targetSessions?.has(this.targetId) && !this.takenOverByUser) {
         const sid = this.conn.targetSessions.get(this.targetId);
         if (sid) {
@@ -753,7 +1065,7 @@ export class CDPTabController {
     }
   }
 
-  async send(method, params = {}, timeoutMs = 15000) {
+  async send(method, params = {}, timeoutMs = 15000, sendOptions = {}) {
     const injectIndicatorIfFirstAttach = (wasAttached, sessionId) => {
       if (!wasAttached && !this._activeIndicatorInjected && method !== "Page.captureScreenshot") {
         this._activeIndicatorInjected = true;
@@ -773,7 +1085,7 @@ export class CDPTabController {
       const wasAttached = Boolean(this.conn.targetSessions?.has(this.targetId));
       const sessionId = await this.conn.ensureTargetSession(this.targetId);
       injectIndicatorIfFirstAttach(wasAttached, sessionId);
-      return await this.conn.send(method, params, sessionId, timeoutMs);
+      return await this.conn.send(method, params, sessionId, timeoutMs, sendOptions);
     } catch (err) {
       // Retry once if session detached (e.g. cross-process navigation)
       if (/Session with given id not found|No session|Target closed|Debugger is not attached/i.test(err.message)) {
@@ -782,7 +1094,7 @@ export class CDPTabController {
         this.screencastActive = false;
         const sessionId = await this.conn.ensureTargetSession(this.targetId);
         injectIndicatorIfFirstAttach(false, sessionId);
-        return await this.conn.send(method, params, sessionId, timeoutMs);
+        return await this.conn.send(method, params, sessionId, timeoutMs, sendOptions);
       }
       throw err;
     }
@@ -1126,6 +1438,15 @@ export class CDPTabController {
 
     const dialogBanner = this._formatActiveDialogBanner();
     const captcha = detectCaptchaChallenge(snap);
+    if (snap.url) this.cachedMeta.url = snap.url;
+    if (snap.title) this.cachedMeta.title = snap.title;
+    this._activeCaptchaState = captcha.detected
+      ? {
+          detected: true,
+          url: snap.url || meta.url || this.cachedMeta.url || "",
+          providers: captcha.providers || [],
+        }
+      : { detected: false, url: "", providers: [] };
     const header = `Tab #${this.id} "${snap.title}" url="${snap.url}" viewport=${snap.viewport.width}x${snap.viewport.height} scroll=(${snap.scroll.x},${snap.scroll.y})`;
     const treeParts = [
       ...(dialogBanner ? [dialogBanner] : []),
@@ -1235,16 +1556,22 @@ export class CDPTabController {
     };
   }
 
-  async evaluate(expression) {
+  async evaluate(expression, options = {}) {
     if (typeof expression === "function") {
       expression = `(${expression.toString()})()`;
     }
+    const timeoutMs = Number(options?.timeoutMs ?? 15000);
     const race = await this._raceWithDialog(
-      this.send("Runtime.evaluate", {
-        expression: String(expression),
-        returnByValue: true,
-        awaitPromise: true,
-      }),
+      this.send(
+        "Runtime.evaluate",
+        {
+          expression: String(expression),
+          returnByValue: true,
+          awaitPromise: true,
+        },
+        timeoutMs,
+        { cache: options?.cache },
+      ),
       { settleDelayMs: 40 },
     );
     if (!race.done) {
@@ -1264,6 +1591,27 @@ export class CDPTabController {
     return res.result?.value;
   }
 
+  async _resetUnsafeTabToBlank() {
+    this.cachedMeta.url = "about:blank";
+    if (this.isExtensionTab && this.chromeTabId != null) {
+      await this.conn.client.request("updateTab", { tabId: this.chromeTabId, url: "about:blank" }, 3000).catch(() => {});
+      return;
+    }
+    await this.send("Page.navigate", { url: "about:blank" }, 3000).catch(() => {});
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    this.cursorState.visible = false;
+    this.stopCompositorAwake({ sendStop: false });
+    if (typeof this.conn?.off === "function") {
+      this.conn.off("cdpEvent", this._boundCdpEvent);
+      this.conn.off("cdpDetached", this._boundCdpDetached);
+    }
+    this._dialogWaiters.clear();
+  }
+
   async goto(url) {
     if (typeof url !== "string" || !url.trim()) {
       throw new TypeError("goto requires a non-empty URL string");
@@ -1273,6 +1621,8 @@ export class CDPTabController {
       normalized = `https://${normalized}`;
     }
     assertSafeBrowserUrl(normalized);
+    this._unsafeNavigationError = null;
+    this._activeCaptchaState = { detected: false, url: "", providers: [] };
     this.cursorState.visible = false;
     this._navigatingByAgent = true;
     try {
@@ -1285,6 +1635,7 @@ export class CDPTabController {
           if (!this.isPrivilegedNewTab(normalized)) {
             await this.waitForDomSettled(4000);
           }
+          await assertControllerPostNavigationSafety(this, () => this._resetUnsafeTabToBlank());
           return;
         }
       }
@@ -1292,6 +1643,7 @@ export class CDPTabController {
       this.cachedMeta.url = normalized;
       await sleep(120);
       await this.waitForDomSettled(4000);
+      await assertControllerPostNavigationSafety(this, () => this._resetUnsafeTabToBlank());
     } finally {
       this._navigatingByAgent = false;
     }
@@ -1303,10 +1655,13 @@ export class CDPTabController {
       const hist = await this.send("Page.getNavigationHistory");
       if (hist.currentIndex > 0) {
         const entry = hist.entries[hist.currentIndex - 1];
+        assertSafeBrowserUrl(entry.url || "");
         this.cursorState.visible = false;
+        this._activeCaptchaState = { detected: false, url: "", providers: [] };
         await this.send("Page.navigateToHistoryEntry", { entryId: entry.id });
         await sleep(100);
         await this.waitForDomSettled(3000);
+        await assertControllerPostNavigationSafety(this, () => this._resetUnsafeTabToBlank());
       }
     } finally {
       this._navigatingByAgent = false;
@@ -1319,10 +1674,13 @@ export class CDPTabController {
       const hist = await this.send("Page.getNavigationHistory");
       if (hist.currentIndex < hist.entries.length - 1) {
         const entry = hist.entries[hist.currentIndex + 1];
+        assertSafeBrowserUrl(entry.url || "");
         this.cursorState.visible = false;
+        this._activeCaptchaState = { detected: false, url: "", providers: [] };
         await this.send("Page.navigateToHistoryEntry", { entryId: entry.id });
         await sleep(100);
         await this.waitForDomSettled(3000);
+        await assertControllerPostNavigationSafety(this, () => this._resetUnsafeTabToBlank());
       }
     } finally {
       this._navigatingByAgent = false;
@@ -1336,6 +1694,7 @@ export class CDPTabController {
       await this.send("Page.reload", {});
       await sleep(100);
       await this.waitForDomSettled(3000);
+      await assertControllerPostNavigationSafety(this, () => this._resetUnsafeTabToBlank());
     } finally {
       this._navigatingByAgent = false;
     }
@@ -1344,12 +1703,7 @@ export class CDPTabController {
   async close() {
     this._navigatingByAgent = true;
     try {
-      this.cursorState.visible = false;
-      this.stopCompositorAwake({ sendStop: false });
-      if (typeof this.conn?.off === "function") {
-        this.conn.off("cdpEvent", this._boundCdpEvent);
-        this.conn.off("cdpDetached", this._boundCdpDetached);
-      }
+      this.dispose();
       if (this.isExtensionTab && this.chromeTabId != null) {
         await this.conn.client.request("closeTab", { tabId: this.chromeTabId }, 5000).catch(() => {});
       } else {
@@ -1447,6 +1801,7 @@ export class CDPTabController {
    * Click by elementIndex (number), [x, y] tuple, or CSS/text selector string.
    */
   async click(target, options = {}) {
+    await assertControllerInteractionAllowed(this, "click");
     let x, y;
     let rect = null;
     let isElementTarget = false;
@@ -1602,6 +1957,7 @@ export class CDPTabController {
   }
 
   async setValue(elementIndex, value, options = {}) {
+    await assertControllerInteractionAllowed(this, "setValue");
     const explicitBadge =
       options.showBadge !== undefined
         ? Boolean(options.showBadge)
@@ -1641,6 +1997,7 @@ export class CDPTabController {
     if (typeof text !== "string") {
       throw new TypeError("typeText requires a string 'text'");
     }
+    await assertControllerInteractionAllowed(this, "typeText");
     const explicitBadge =
       options.showBadge !== undefined
         ? Boolean(options.showBadge)
@@ -1689,6 +2046,7 @@ export class CDPTabController {
   }
 
   async pressKey(elementIndex, key, options = {}) {
+    await assertControllerInteractionAllowed(this, "pressKey");
     const clippedKey = String(key ?? "").length > 14 ? `${String(key).slice(0, 12)}..` : String(key ?? "");
     const explicitBadge =
       options.showBadge !== undefined
@@ -1755,6 +2113,7 @@ export class CDPTabController {
   }
 
   async paste(elementIndex, text, options = {}) {
+    await assertControllerInteractionAllowed(this, "paste");
     const explicitBadge =
       options.showBadge !== undefined
         ? Boolean(options.showBadge)
@@ -1882,8 +2241,7 @@ export class CDPTabController {
         y = this.cursorState.y;
       } else {
         const anchor = await this.evaluate(buildGetActiveElementAnchorExpr()).catch(() => null);
-        x = anchor?.viewport?.width ? Math.round(anchor.viewport.width / 2) : 640;
-        y = anchor?.viewport?.height ? Math.round(anchor.viewport.height / 2) : 400;
+        ({ x, y } = resolveViewportScrollAnchor(anchor));
       }
     }
 
@@ -1949,6 +2307,7 @@ export class CDPTabController {
   }
 
   async drag(from, to, options = {}) {
+    await assertControllerInteractionAllowed(this, "drag");
     const resolveEndpoint = async (ep, label) => {
       if (Array.isArray(ep) && ep.length >= 2) {
         const x = Number(ep[0]);
@@ -2043,7 +2402,7 @@ export class CDPTabController {
       const b64 = buf.toString("base64");
       for (let off = 0; off < b64.length; off += CHUNK_CHARS) {
         const chunk = b64.slice(off, off + CHUNK_CHARS);
-        await this.evaluate(buildAppendUploadChunkExpr(uploadId, i, chunk));
+        await this.evaluate(buildAppendUploadChunkExpr(uploadId, i, chunk), { cache: false });
       }
       const mimeType = guessMimeType(fp);
       metas.push({
@@ -2088,10 +2447,15 @@ export class CDPTabController {
    *   with `DataTransfer` onto custom dropzones!
    */
   async uploadFiles(target, filePaths, options = {}) {
-    const files = (Array.isArray(filePaths) ? filePaths : [filePaths]).map((f) => path.resolve(String(f)));
-    if (files.length === 0) {
+    const rawList = Array.isArray(filePaths) ? filePaths : [filePaths];
+    if (rawList.length === 0) {
       throw new Error("uploadFiles requires at least one file path");
     }
+    const files = rawList.map((f) => {
+      const raw = String(f);
+      assertSafeUploadPath(raw);
+      return path.resolve(raw);
+    });
     for (const f of files) {
       if (!fs.existsSync(f) || !fs.statSync(f).isFile()) {
         throw new Error(`Upload file does not exist or is not a file: ${f}`);
@@ -2556,8 +2920,26 @@ export class CDPTabController {
 
   async _resolveFrameTarget(iframeSelector) {
     await this.send("DOM.enable", {}).catch(() => {});
+    const findFrameExpr = `(() => {
+      const sel = ${JSON.stringify(String(iframeSelector))};
+      function findIn(root, depth) {
+        if (!root || depth > 12) return null;
+        try {
+          const direct = root.querySelector?.(sel);
+          if (direct) return direct;
+        } catch {}
+        for (const el of root.querySelectorAll?.("*") || []) {
+          if (el.shadowRoot) {
+            const inner = findIn(el.shadowRoot, depth + 1);
+            if (inner) return inner;
+          }
+        }
+        return null;
+      }
+      return findIn(document, 0);
+    })()`;
     const frameEval = await this.send("Runtime.evaluate", {
-      expression: `document.querySelector(${JSON.stringify(String(iframeSelector))})`,
+      expression: findFrameExpr,
     });
     const objectId = frameEval?.result?.objectId;
     if (!objectId) {
@@ -2568,11 +2950,22 @@ export class CDPTabController {
       objectId,
       functionDeclaration: `function() {
         const r = this.getBoundingClientRect();
+        let offX = 0;
+        let offY = 0;
+        try {
+          let curWin = this.ownerDocument?.defaultView;
+          while (curWin && curWin !== window && curWin.frameElement) {
+            const fr = curWin.frameElement.getBoundingClientRect();
+            offX += fr.left + (curWin.frameElement.clientLeft || 0);
+            offY += fr.top + (curWin.frameElement.clientTop || 0);
+            curWin = curWin.parent;
+          }
+        } catch {}
         let sameOrigin = false;
-        try { sameOrigin = Boolean(this.contentDocument && this.contentDocument.body); } catch { sameOrigin = false; }
+        try { sameOrigin = Boolean(this.contentDocument && (this.contentDocument.body || this.contentDocument.documentElement)); } catch { sameOrigin = false; }
         return {
-          left: Math.round(r.left + (this.clientLeft || 0)),
-          top: Math.round(r.top + (this.clientTop || 0)),
+          left: Math.round(r.left + offX + (this.clientLeft || 0)),
+          top: Math.round(r.top + offY + (this.clientTop || 0)),
           width: Math.round(this.clientWidth || r.width || 0),
           height: Math.round(this.clientHeight || r.height || 0),
           src: this.src || this.getAttribute("src") || "",
@@ -2590,7 +2983,7 @@ export class CDPTabController {
       return { mode: "same_origin", frameMeta, childSessionId: null };
     }
 
-    // Cross-origin OOPIF resolution via DOM.describeNode frameId or URL match
+    // Cross-origin OOPIF resolution via DOM.describeNode frameId or exact URL match
     let frameId = null;
     try {
       const desc = await this.send("DOM.describeNode", { objectId });
@@ -2605,15 +2998,18 @@ export class CDPTabController {
       }
     }
     if (!matched && frameMeta.src) {
+      const baseUrl = this.cachedMeta?.url || undefined;
+      let normalizedSrc = frameMeta.src;
+      try {
+        normalizedSrc = new URL(frameMeta.src, baseUrl).href;
+      } catch {}
       for (const child of this.childFrames.values()) {
-        if (child.url === frameMeta.src || (child.url && frameMeta.src && child.url.startsWith(frameMeta.src))) {
+        if (!child.url) continue;
+        if (child.url === frameMeta.src || child.url === normalizedSrc) {
           matched = child;
           break;
         }
       }
-    }
-    if (!matched && this.childFrames.size === 1) {
-      matched = Array.from(this.childFrames.values())[0];
     }
     if (!matched) {
       throw new Error(
@@ -2636,7 +3032,22 @@ export class CDPTabController {
         return {
           resolved,
           value: await self.evaluate(`(() => {
-            const frameEl = document.querySelector(${JSON.stringify(String(iframeSelector))});
+            const sel = ${JSON.stringify(String(iframeSelector))};
+            function findIn(root, depth) {
+              if (!root || depth > 12) return null;
+              try {
+                const direct = root.querySelector?.(sel);
+                if (direct) return direct;
+              } catch {}
+              for (const el of root.querySelectorAll?.("*") || []) {
+                if (el.shadowRoot) {
+                  const inner = findIn(el.shadowRoot, depth + 1);
+                  if (inner) return inner;
+                }
+              }
+              return null;
+            }
+            const frameEl = findIn(document, 0);
             if (!frameEl || !frameEl.contentWindow) throw new Error("Iframe detached");
             return frameEl.contentWindow.eval(${JSON.stringify(exprStr)});
           })()`),
@@ -2659,23 +3070,28 @@ export class CDPTabController {
       return { resolved, value: res.result?.value };
     };
 
+    const mapPoint = (resolved, pt) => ({
+      x: resolved.frameMeta.left + pt.x,
+      y: resolved.frameMeta.top + pt.y,
+      rect: pt.rect
+        ? {
+            x: resolved.frameMeta.left + pt.rect.x,
+            y: resolved.frameMeta.top + pt.rect.y,
+            width: pt.rect.width,
+            height: pt.rect.height,
+          }
+        : null,
+    });
+
     const resolveInnerCoords = async (innerTarget, { focus = false } = {}) => {
       const { resolved, value: prep } = await evalInFrame(buildPrepareElementExpr(innerTarget, { focus }));
       if (!prep?.ok) {
         throw new Error(prep?.error || `Failed to locate ${JSON.stringify(innerTarget)} inside iframe ${iframeSelector}`);
       }
-      const topX = resolved.frameMeta.left + prep.x;
-      const topY = resolved.frameMeta.top + prep.y;
-      const topRect = prep.rect
-        ? {
-            x: resolved.frameMeta.left + prep.rect.x,
-            y: resolved.frameMeta.top + prep.rect.y,
-            width: prep.rect.width,
-            height: prep.rect.height,
-          }
-        : null;
-      return { x: topX, y: topY, rect: topRect };
+      return mapPoint(resolved, prep);
     };
+
+    const frameWrapper = { evalInFrame, mapPoint, iframeSelector };
 
     return {
       async evaluate(expression) {
@@ -2694,6 +3110,7 @@ export class CDPTabController {
         };
       },
       async click(innerTarget, opts = {}) {
+        await assertControllerInteractionAllowed(self, "click");
         const pt = await resolveInnerCoords(innerTarget);
         return self.click([pt.x, pt.y], { ...opts, rect: pt.rect });
       },
@@ -2702,6 +3119,7 @@ export class CDPTabController {
         return self.hover([pt.x, pt.y], { ...opts, rect: pt.rect });
       },
       async setValue(innerTarget, value, opts = {}) {
+        await assertControllerInteractionAllowed(self, "setValue");
         const { resolved, value: res } = await evalInFrame(buildSetValueExpr(innerTarget, value));
         if (!res?.ok) {
           throw new Error(res?.error || `Failed to setValue on ${JSON.stringify(innerTarget)} in ${iframeSelector}`);
@@ -2720,105 +3138,80 @@ export class CDPTabController {
         return res;
       },
       async typeText(innerTarget, text, opts = {}) {
+        await assertControllerInteractionAllowed(self, "typeText");
         const pt = await resolveInnerCoords(innerTarget, { focus: true });
         await self.glideCursorTo({ x: pt.x, y: pt.y, rect: pt.rect }, { showCursor: opts.showCursor });
         return self.typeText(null, text, opts);
       },
       locator(innerSelector) {
-        const frameSelf = this;
-        return {
-          click: (opts) => frameSelf.click(innerSelector, opts),
-          hover: (opts) => frameSelf.hover(innerSelector, opts),
-          fill: (val, opts) => frameSelf.setValue(innerSelector, val, opts),
-          type: (txt, opts) => frameSelf.typeText(innerSelector, txt, opts),
-          textContent: () =>
-            frameSelf.evaluate(`document.querySelector(${JSON.stringify(innerSelector)})?.textContent ?? null`),
-          innerText: () =>
-            frameSelf.evaluate(`document.querySelector(${JSON.stringify(innerSelector)})?.innerText ?? null`),
-        };
+        return createTabLocator(self, parseLocatorTargetToSteps(innerSelector), frameWrapper);
+      },
+      getByRole(role, opts = {}) {
+        return createTabLocator(self, [{ kind: "role", role, name: opts.name ?? null, exact: Boolean(opts.exact) }], frameWrapper);
+      },
+      getByText(text, opts = {}) {
+        return createTabLocator(self, [{ kind: "text", text, exact: Boolean(opts.exact) }], frameWrapper);
+      },
+      getByLabel(text, opts = {}) {
+        return createTabLocator(self, [{ kind: "label", text, exact: Boolean(opts.exact) }], frameWrapper);
+      },
+      getByPlaceholder(text, opts = {}) {
+        return createTabLocator(self, [{ kind: "placeholder", text, exact: Boolean(opts.exact) }], frameWrapper);
+      },
+      getByTestId(testId, opts = {}) {
+        return createTabLocator(self, [{ kind: "testid", testId, exact: opts.exact !== false }], frameWrapper);
       },
     };
   }
 
-  async waitFor(selectorOrMs, timeoutMs = 8000) {
+  async waitFor(selectorOrMs, timeoutMsOrOpts = 8000) {
     if (typeof selectorOrMs === "number") {
       await sleep(Math.min(30000, Math.max(0, selectorOrMs)));
       return true;
     }
+    const opts = typeof timeoutMsOrOpts === "object" && timeoutMsOrOpts ? timeoutMsOrOpts : { timeout: timeoutMsOrOpts };
+    const timeoutMs = Number(opts.timeout ?? 8000);
+    const state = opts.state || "attached";
     const sel = String(selectorOrMs);
+    const steps = parseLocatorTargetToSteps(sel);
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const found = await this.evaluate(`(() => {
-        const s = ${JSON.stringify(sel)};
-        if (s.startsWith("text=")) {
-          const needle = s.slice(5).trim().toLowerCase();
-          return (document.body?.innerText || "").toLowerCase().includes(needle);
-        }
-        return Boolean(document.querySelector(s));
-      })()`).catch(() => false);
-      if (found) return true;
+      const checkRes = await this.evaluate(buildLocatorPipelineExpr(steps, { op: "checkWait", state })).catch(() => null);
+      if (checkRes?.satisfied) return true;
       await sleep(100);
     }
-    throw new Error(`Timed out waiting ${timeoutMs}ms for "${sel}"`);
+    throw new Error(`Timed out waiting ${timeoutMs}ms for "${sel}" (state=${state})`);
   }
 
   /**
-   * Playwright-compatible locator helper for batching selector operations inside cua_repl (`js`)
+   * Playwright-compatible locator helpers for batching selector operations inside cua_repl (`js`)
    */
   locator(selector) {
-    const self = this;
-    return {
-      async click(opts) {
-        return self.click(selector, opts);
-      },
-      async hover(opts) {
-        return self.hover(selector, opts);
-      },
-      async fill(value, opts) {
-        return self.setValue(selector, value, opts);
-      },
-      async setInputFiles(files, opts) {
-        return self.uploadFiles(selector, files, opts);
-      },
-      async type(text, opts) {
-        const prep = await self.evaluate(buildPrepareElementExpr(selector, { focus: true }));
-        if (!prep?.ok) throw new Error(prep?.error || `No element for selector ${selector}`);
-        await self.showVirtualCursor({ x: prep.x, y: prep.y, rect: prep.rect }, opts);
-        return self.typeText(null, text, opts);
-      },
-      async press(key, opts) {
-        const prep = await self.evaluate(buildPrepareElementExpr(selector, { focus: true }));
-        if (!prep?.ok) throw new Error(prep?.error || `No element for selector ${selector}`);
-        await self.showVirtualCursor({ x: prep.x, y: prep.y, rect: prep.rect }, opts);
-        return self.pressKey(null, key, opts);
-      },
-      async textContent() {
-        return self.evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? null`);
-      },
-      async innerText() {
-        return self.evaluate(`document.querySelector(${JSON.stringify(selector)})?.innerText ?? null`);
-      },
-      async getAttribute(attr) {
-        return self.evaluate(
-          `document.querySelector(${JSON.stringify(selector)})?.getAttribute(${JSON.stringify(attr)}) ?? null`,
-        );
-      },
-      async count() {
-        return self.evaluate(`document.querySelectorAll(${JSON.stringify(selector)}).length`);
-      },
-      async isVisible() {
-        return self.evaluate(`(() => {
-          const el = document.querySelector(${JSON.stringify(selector)});
-          if (!el) return false;
-          const r = el.getBoundingClientRect();
-          const st = getComputedStyle(el);
-          return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none";
-        })()`);
-      },
-      async waitFor(opts = {}) {
-        return self.waitFor(selector, opts.timeout ?? 8000);
-      },
-    };
+    return createTabLocator(this, parseLocatorTargetToSteps(selector));
+  }
+
+  getByRole(role, opts = {}) {
+    return createTabLocator(this, [{ kind: "role", role, name: opts.name ?? null, exact: Boolean(opts.exact) }]);
+  }
+
+  getByText(text, opts = {}) {
+    return createTabLocator(this, [{ kind: "text", text, exact: Boolean(opts.exact) }]);
+  }
+
+  getByLabel(text, opts = {}) {
+    return createTabLocator(this, [{ kind: "label", text, exact: Boolean(opts.exact) }]);
+  }
+
+  getByPlaceholder(text, opts = {}) {
+    return createTabLocator(this, [{ kind: "placeholder", text, exact: Boolean(opts.exact) }]);
+  }
+
+  getByTestId(testId, opts = {}) {
+    return createTabLocator(this, [{ kind: "testid", testId, exact: opts.exact !== false }]);
+  }
+
+  async domSnapshot(opts = {}) {
+    return this.evaluate(buildDomSnapshotExpr(opts));
   }
 }
 
@@ -2856,6 +3249,8 @@ export class BrowserFallbackTabController {
       highlightedRect: null,
       updatedAt: 0,
     };
+    this._activeCaptchaState = { detected: false, url: "", providers: [] };
+    this._unsafeNavigationError = null;
   }
 
   isCursorCurrentlyVisible() {
@@ -3086,6 +3481,15 @@ export class BrowserFallbackTabController {
       captchaSignals: [],
     };
     const captcha = detectCaptchaChallenge(snap);
+    if (snap.url) this.cachedMeta.url = snap.url;
+    if (snap.title) this.cachedMeta.title = snap.title;
+    this._activeCaptchaState = captcha.detected
+      ? {
+          detected: true,
+          url: snap.url || meta.url || this.cachedMeta.url || "",
+          providers: captcha.providers || [],
+        }
+      : { detected: false, url: "", providers: [] };
     const header = `Tab #${this.id} "${snap.title}" url="${snap.url}" viewport=${snap.viewport.width}x${snap.viewport.height} scroll=(${snap.scroll.x},${snap.scroll.y})`;
     const fullTree = [
       header,
@@ -3192,6 +3596,16 @@ export class BrowserFallbackTabController {
     };
   }
 
+  async _resetUnsafeTabToBlank() {
+    this.cachedMeta.url = "about:blank";
+    const jxa = `(() => {
+      ${this.buildTabLookupJxa()}
+      tab.url = "about:blank";
+      return JSON.stringify({ ok: true });
+    })()`;
+    await this.runJxa(jxa, { op: "goto", url: "about:blank" }).catch(() => {});
+  }
+
   async goto(url) {
     if (typeof url !== "string" || !url.trim()) {
       throw new TypeError("goto requires a non-empty URL string");
@@ -3201,6 +3615,8 @@ export class BrowserFallbackTabController {
       normalized = `https://${normalized}`;
     }
     assertSafeBrowserUrl(normalized);
+    this._unsafeNavigationError = null;
+    this._activeCaptchaState = { detected: false, url: "", providers: [] };
     this.cursorState.visible = false;
     const jxa = `(() => {
       ${this.buildTabLookupJxa()}
@@ -3208,22 +3624,28 @@ export class BrowserFallbackTabController {
       return JSON.stringify({ ok: true, url: ${JSON.stringify(normalized)} });
     })()`;
     await this.runJxa(jxa, { op: "goto", url: normalized });
+    this.cachedMeta.url = normalized;
     await sleep(120);
     await this.waitForDomSettled(3000);
+    await assertControllerPostNavigationSafety(this, () => this._resetUnsafeTabToBlank());
   }
 
   async back() {
     this.cursorState.visible = false;
+    this._activeCaptchaState = { detected: false, url: "", providers: [] };
     await this.evaluate("window.history.back(); true;");
     await sleep(100);
     await this.waitForDomSettled(2500);
+    await assertControllerPostNavigationSafety(this, () => this._resetUnsafeTabToBlank());
   }
 
   async forward() {
     this.cursorState.visible = false;
+    this._activeCaptchaState = { detected: false, url: "", providers: [] };
     await this.evaluate("window.history.forward(); true;");
     await sleep(100);
     await this.waitForDomSettled(2500);
+    await assertControllerPostNavigationSafety(this, () => this._resetUnsafeTabToBlank());
   }
 
   async reload() {
@@ -3231,6 +3653,7 @@ export class BrowserFallbackTabController {
     await this.evaluate("window.location.reload(); true;");
     await sleep(100);
     await this.waitForDomSettled(2500);
+    await assertControllerPostNavigationSafety(this, () => this._resetUnsafeTabToBlank());
   }
 
   async close() {
@@ -3323,6 +3746,7 @@ export class BrowserFallbackTabController {
   }
 
   async click(target, options = {}) {
+    await assertControllerInteractionAllowed(this, "click");
     let x, y;
     let rect = null;
     let targetSpec = null;
@@ -3412,10 +3836,10 @@ export class BrowserFallbackTabController {
         clientX: ${Number(x)},
         clientY: ${Number(y)},
         button: ${btnNum},
-        altKey: ${Boolean(mods & CDP_MODIFIER_BITS.Alt)},
-        ctrlKey: ${Boolean(mods & CDP_MODIFIER_BITS.Control)},
-        metaKey: ${Boolean(mods & CDP_MODIFIER_BITS.Meta)},
-        shiftKey: ${Boolean(mods & CDP_MODIFIER_BITS.Shift)},
+        altKey: ${hasCDPModifier(mods, "alt")},
+        ctrlKey: ${hasCDPModifier(mods, "ctrl")},
+        metaKey: ${hasCDPModifier(mods, "meta")},
+        shiftKey: ${hasCDPModifier(mods, "shift")},
       };
       for (let i = 1; i <= ${clickCount}; i++) {
         const downInit = Object.assign({}, baseInit, { buttons: ${buttonsMask}, detail: i });
@@ -3444,6 +3868,7 @@ export class BrowserFallbackTabController {
   }
 
   async setValue(elementIndex, value, options = {}) {
+    await assertControllerInteractionAllowed(this, "setValue");
     const explicitBadge =
       options.showBadge !== undefined
         ? Boolean(options.showBadge)
@@ -3482,6 +3907,7 @@ export class BrowserFallbackTabController {
     if (typeof text !== "string") {
       throw new TypeError("typeText requires a string 'text'");
     }
+    await assertControllerInteractionAllowed(this, "typeText");
     const explicitBadge =
       options.showBadge !== undefined
         ? Boolean(options.showBadge)
@@ -3517,6 +3943,7 @@ export class BrowserFallbackTabController {
   }
 
   async pressKey(elementIndex, key, options = {}) {
+    await assertControllerInteractionAllowed(this, "pressKey");
     const clippedKey = String(key ?? "").length > 14 ? `${String(key).slice(0, 12)}..` : String(key ?? "");
     const explicitBadge =
       options.showBadge !== undefined
@@ -3550,10 +3977,10 @@ export class BrowserFallbackTabController {
         which: ${Number(spec.windowsVirtualKeyCode || 0)},
         bubbles: true,
         cancelable: true,
-        altKey: ${Boolean(mods & CDP_MODIFIER_BITS.Alt)},
-        ctrlKey: ${Boolean(mods & CDP_MODIFIER_BITS.Control)},
-        metaKey: ${Boolean(mods & CDP_MODIFIER_BITS.Meta)},
-        shiftKey: ${Boolean(mods & CDP_MODIFIER_BITS.Shift)},
+        altKey: ${hasCDPModifier(mods, "alt")},
+        ctrlKey: ${hasCDPModifier(mods, "ctrl")},
+        metaKey: ${hasCDPModifier(mods, "meta")},
+        shiftKey: ${hasCDPModifier(mods, "shift")},
       };
       const notCancelled = el.dispatchEvent(new KeyboardEvent("keydown", init));
       if (notCancelled && ${JSON.stringify(spec.key)} === "Enter" && el.form && typeof el.form.requestSubmit === "function") {
@@ -3565,6 +3992,7 @@ export class BrowserFallbackTabController {
   }
 
   async paste(elementIndex, text, options = {}) {
+    await assertControllerInteractionAllowed(this, "paste");
     const explicitBadge =
       options.showBadge !== undefined
         ? Boolean(options.showBadge)
@@ -3691,8 +4119,7 @@ export class BrowserFallbackTabController {
         y = this.cursorState.y;
       } else {
         const anchor = await this.evaluate(buildGetActiveElementAnchorExpr()).catch(() => null);
-        x = anchor?.viewport?.width ? Math.round(anchor.viewport.width / 2) : 640;
-        y = anchor?.viewport?.height ? Math.round(anchor.viewport.height / 2) : 400;
+        ({ x, y } = resolveViewportScrollAnchor(anchor));
       }
     }
     const amt = Math.round((Number(pages) || 1) * 520);
@@ -3756,6 +4183,7 @@ export class BrowserFallbackTabController {
   }
 
   async drag(from, to, options = {}) {
+    await assertControllerInteractionAllowed(this, "drag");
     const resolveEndpoint = async (ep, label) => {
       if (Array.isArray(ep) && ep.length >= 2) {
         const x = Number(ep[0]);
@@ -3824,73 +4252,51 @@ export class BrowserFallbackTabController {
     throw new Error(`File input upload on ${this.id} requires a CDP browser tab (open_browser_tab).`);
   }
 
-  async waitFor(selectorOrMs, timeoutMs = 8000) {
+  async waitFor(selectorOrMs, timeoutMsOrOpts = 8000) {
     if (typeof selectorOrMs === "number") {
       await sleep(Math.min(30000, Math.max(0, selectorOrMs)));
       return true;
     }
+    const opts = typeof timeoutMsOrOpts === "object" && timeoutMsOrOpts ? timeoutMsOrOpts : { timeout: timeoutMsOrOpts };
+    const timeoutMs = Number(opts.timeout ?? 8000);
+    const state = opts.state || "attached";
     const sel = String(selectorOrMs);
+    const steps = parseLocatorTargetToSteps(sel);
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const found = await this.evaluate(`(() => {
-        const s = ${JSON.stringify(sel)};
-        if (s.startsWith("text=")) {
-          const needle = s.slice(5).trim().toLowerCase();
-          return (document.body?.innerText || "").toLowerCase().includes(needle);
-        }
-        return Boolean(document.querySelector(s));
-      })()`).catch(() => false);
-      if (found) return true;
+      const checkRes = await this.evaluate(buildLocatorPipelineExpr(steps, { op: "checkWait", state })).catch(() => null);
+      if (checkRes?.satisfied) return true;
       await sleep(120);
     }
-    throw new Error(`Timed out waiting ${timeoutMs}ms for "${sel}"`);
+    throw new Error(`Timed out waiting ${timeoutMs}ms for "${sel}" (state=${state})`);
   }
 
   locator(selector) {
-    const self = this;
-    return {
-      async click(opts) {
-        return self.click(selector, opts);
-      },
-      async hover(opts) {
-        return self.hover(selector, opts);
-      },
-      async fill(value, opts) {
-        return self.setValue(selector, value, opts);
-      },
-      async type(text, opts) {
-        return self.typeText(selector, text, opts);
-      },
-      async press(key, opts) {
-        return self.pressKey(selector, key, opts);
-      },
-      async textContent() {
-        return self.evaluate(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? null`);
-      },
-      async innerText() {
-        return self.evaluate(`document.querySelector(${JSON.stringify(selector)})?.innerText ?? null`);
-      },
-      async getAttribute(attr) {
-        return self.evaluate(
-          `document.querySelector(${JSON.stringify(selector)})?.getAttribute(${JSON.stringify(attr)}) ?? null`,
-        );
-      },
-      async count() {
-        return self.evaluate(`document.querySelectorAll(${JSON.stringify(selector)}).length`);
-      },
-      async isVisible() {
-        return self.evaluate(`(() => {
-          const el = document.querySelector(${JSON.stringify(selector)});
-          if (!el) return false;
-          const r = el.getBoundingClientRect();
-          const st = getComputedStyle(el);
-          return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none";
-        })()`);
-      },
-      async waitFor(opts = {}) {
-        return self.waitFor(selector, opts.timeout ?? 8000);
-      },
-    };
+    return createTabLocator(this, parseLocatorTargetToSteps(selector));
+  }
+
+  getByRole(role, opts = {}) {
+    return createTabLocator(this, [{ kind: "role", role, name: opts.name ?? null, exact: Boolean(opts.exact) }]);
+  }
+
+  getByText(text, opts = {}) {
+    return createTabLocator(this, [{ kind: "text", text, exact: Boolean(opts.exact) }]);
+  }
+
+  getByLabel(text, opts = {}) {
+    return createTabLocator(this, [{ kind: "label", text, exact: Boolean(opts.exact) }]);
+  }
+
+  getByPlaceholder(text, opts = {}) {
+    return createTabLocator(this, [{ kind: "placeholder", text, exact: Boolean(opts.exact) }]);
+  }
+
+  getByTestId(testId, opts = {}) {
+    return createTabLocator(this, [{ kind: "testid", testId, exact: opts.exact !== false }]);
+  }
+
+  async domSnapshot(opts = {}) {
+    return this.evaluate(buildDomSnapshotExpr(opts));
   }
 }
 
@@ -4141,6 +4547,7 @@ export class BrowserManager {
       try {
         const res = await rec.client.request("listAllTabs", {}, 2500);
         const rawTabs = Array.isArray(res?.tabs) ? res.tabs : [];
+        this.extensionBridge.updateBridgeFocusMetadata?.(rec, rawTabs, res);
         const liveTargetIds = new Set();
         const mappedTabs = rawTabs.map((t) => {
           const ctrl = this.getOrRegisterExtensionTabController(t, rec);
@@ -4168,6 +4575,7 @@ export class BrowserManager {
         // Prune stale controllers for tabs closed in this extension browser
         for (const [id, ctrl] of Array.from(this.tabs.entries())) {
           if (ctrl.browserId === rec.browserId && !liveTargetIds.has(ctrl.targetId)) {
+            ctrl.dispose?.();
             this.tabs.delete(id);
             this.targetToTabId.delete(ctrl.targetId);
           }
@@ -5180,8 +5588,11 @@ export class BrowserManager {
 
   closeAll() {
     for (const t of this.tabs.values()) {
+      t.dispose?.();
       t.stopCompositorAwake?.({ sendStop: false });
     }
+    this.tabs.clear();
+    this.targetToTabId.clear();
     this.extensionBridge.closeAll();
     for (const c of this.connections.values()) {
       c.close();

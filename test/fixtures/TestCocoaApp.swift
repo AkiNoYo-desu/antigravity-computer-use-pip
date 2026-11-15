@@ -1,8 +1,46 @@
 import Cocoa
 
+final class FullScreenAccessibleWindow: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+final class RichPasteProbeView: NSTextView {
+    var onPasteSummary: ((String) -> Void)?
+
+    override func paste(_ sender: Any?) {
+        let pb = NSPasteboard.general
+        let hasHTML = pb.data(forType: .html) != nil
+        let hasRTF = pb.data(forType: .rtf) != nil
+        let hasPlain = pb.string(forType: .string) != nil
+        let htmlTags: String = {
+            guard let d = pb.data(forType: .html), let s = String(data: d, encoding: .utf8) else { return "" }
+            var found: [String] = []
+            for (needle, name) in [
+                ("<h1>", "h1"),
+                ("<strong>", "strong"),
+                ("<em>", "em"),
+                ("<code>", "code"),
+                ("<pre>", "pre"),
+                ("<a ", "a"),
+                ("<blockquote>", "blockquote"),
+                ("<ul>", "ul"),
+                ("<ol>", "ol")
+            ] {
+                if s.contains(needle) {
+                    found.append(name)
+                }
+            }
+            return found.joined(separator: ",")
+        }()
+        super.paste(sender)
+        onPasteSummary?("RichPaste: html=\(hasHTML) rtf=\(hasRTF) plain=\(hasPlain) tags=[\(htmlTags)]")
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var winAlpha: NSWindow!
-    var winBeta: NSWindow!
+    var winAlpha: FullScreenAccessibleWindow!
+    var winBeta: FullScreenAccessibleWindow!
     var counter = 0
     var counterLabel: NSTextField!
     var alphaInput: NSTextField!
@@ -10,6 +48,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     var betaStatusLabel: NSTextField!
     var betaInput: NSTextField!
+    var richPasteStatusLabel: NSTextField!
+    var richEditor: RichPasteProbeView!
 
     func setupMenuBar() {
         let mainMenu = NSMenu()
@@ -40,20 +80,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         betaStatusLabel.stringValue = "Beta: Fired"
     }
 
+    // Enable background Edit -> Paste when NSApp is inactive (activate: false) by routing to the active window text responder
+    @objc func paste(_ sender: Any?) {
+        if let textResponder = winBeta?.firstResponder as? NSText {
+            textResponder.paste(sender)
+            return
+        }
+        if let textResponder = winAlpha?.firstResponder as? NSText {
+            textResponder.paste(sender)
+        }
+    }
+
+    private func makeAuxWindow(contentRect: NSRect, title: String) -> FullScreenAccessibleWindow {
+        let win = FullScreenAccessibleWindow(
+            contentRect: contentRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = title
+        win.level = .normal
+        win.isFloatingPanel = false
+        win.hidesOnDeactivate = false
+        win.becomesKeyOnlyIfNeeded = false
+        win.isReleasedWhenClosed = false
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        return win
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMenuBar()
         let rawPrefix = ProcessInfo.processInfo.environment["AG_WINDOW_PREFIX"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let windowPrefix = rawPrefix.isEmpty ? "AGTestWindow" : rawPrefix
 
-        winAlpha = NSWindow(
+        winAlpha = makeAuxWindow(
             contentRect: NSRect(x: 80, y: 120, width: 380, height: 240),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
+            title: "\(windowPrefix) Alpha"
         )
-        winAlpha.title = "\(windowPrefix) Alpha"
-        winAlpha.isReleasedWhenClosed = false
-        winAlpha.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
         let alphaContent = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 240))
         counterLabel = NSTextField(labelWithString: "Counter: 0")
@@ -77,30 +140,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         winAlpha.contentView = alphaContent
         winAlpha.orderFrontRegardless()
 
-        winBeta = NSWindow(
-            contentRect: NSRect(x: 490, y: 120, width: 380, height: 240),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
+        winBeta = makeAuxWindow(
+            contentRect: NSRect(x: 490, y: 120, width: 380, height: 300),
+            title: "\(windowPrefix) Beta"
         )
-        winBeta.title = "\(windowPrefix) Beta"
-        winBeta.isReleasedWhenClosed = false
-        winBeta.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let betaContent = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 240))
+        let betaContent = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 300))
         betaStatusLabel = NSTextField(labelWithString: "Beta: Ready")
-        betaStatusLabel.frame = NSRect(x: 20, y: 185, width: 200, height: 24)
+        betaStatusLabel.frame = NSRect(x: 20, y: 255, width: 200, height: 24)
         betaContent.addSubview(betaStatusLabel)
 
         let betaBtn = NSButton(title: "Trigger Beta", target: self, action: #selector(onTriggerBeta(_:)))
-        betaBtn.frame = NSRect(x: 20, y: 140, width: 160, height: 32)
+        betaBtn.frame = NSRect(x: 20, y: 210, width: 160, height: 32)
         betaContent.addSubview(betaBtn)
 
         betaInput = NSTextField(string: "Hello World Beta")
         betaInput.placeholderString = "BetaInput"
         betaInput.setAccessibilityTitle("BetaInput")
-        betaInput.frame = NSRect(x: 20, y: 90, width: 300, height: 28)
+        betaInput.frame = NSRect(x: 20, y: 168, width: 300, height: 28)
         betaContent.addSubview(betaInput)
+
+        richPasteStatusLabel = NSTextField(labelWithString: "RichPaste: Idle")
+        richPasteStatusLabel.frame = NSRect(x: 20, y: 132, width: 340, height: 22)
+        betaContent.addSubview(richPasteStatusLabel)
+
+        let scrollView = NSScrollView(frame: NSRect(x: 20, y: 20, width: 340, height: 104))
+        scrollView.hasVerticalScroller = true
+        scrollView.borderType = .bezelBorder
+        richEditor = RichPasteProbeView(frame: NSRect(x: 0, y: 0, width: 320, height: 100))
+        richEditor.isRichText = true
+        richEditor.importsGraphics = false
+        richEditor.isEditable = true
+        richEditor.isSelectable = true
+        richEditor.string = "RichMarkdownSeed"
+        richEditor.setAccessibilityTitle("RichMarkdownEditor")
+        richEditor.setAccessibilityLabel("RichMarkdownEditor")
+        richEditor.onPasteSummary = { [weak self] summary in
+            self?.richPasteStatusLabel.stringValue = summary
+        }
+        scrollView.documentView = richEditor
+        betaContent.addSubview(scrollView)
 
         winBeta.contentView = betaContent
         winBeta.orderFrontRegardless()

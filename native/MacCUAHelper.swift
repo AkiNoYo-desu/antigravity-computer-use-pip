@@ -4,9 +4,76 @@ import ApplicationServices
 import CoreGraphics
 import ScreenCaptureKit
 import QuartzCore
+import IOKit.pwr_mgt
 
 @_silgen_name("_AXUIElementGetWindow")
 func _AXUIElementGetWindow(_ element: AXUIElement, _ id: UnsafeMutablePointer<CGWindowID>) -> AXError
+
+// MARK: - Display-Awake Power Assertion Manager (PreventUserIdleDisplaySleep)
+
+final class DisplaySleepAssertionManager {
+    static let shared = DisplaySleepAssertionManager()
+
+    private let lock = NSLock()
+    private var assertionID: IOPMAssertionID = 0
+    private var hasAssertion: Bool = false
+    private var idleTimer: DispatchSourceTimer? = nil
+    private let idleTimeoutSec: TimeInterval = 120.0
+
+    private init() {}
+
+    var isPreventingDisplaySleep: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return hasAssertion
+    }
+
+    func touchActivity() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if !hasAssertion {
+            var createdID: IOPMAssertionID = 0
+            let kr = IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                "Antigravity Computer Use active desktop session" as CFString,
+                &createdID
+            )
+            if kr == kIOReturnSuccess {
+                assertionID = createdID
+                hasAssertion = true
+            }
+        }
+
+        if let timer = idleTimer {
+            timer.schedule(deadline: .now() + idleTimeoutSec)
+        } else {
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + idleTimeoutSec)
+            timer.setEventHandler { [weak self] in
+                self?.releaseAssertion()
+            }
+            timer.resume()
+            idleTimer = timer
+        }
+    }
+
+    func releaseAssertion() {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if let timer = idleTimer {
+            timer.cancel()
+            idleTimer = nil
+        }
+        if hasAssertion {
+            IOPMAssertionRelease(assertionID)
+            assertionID = 0
+            hasAssertion = false
+        }
+    }
+}
 
 // MARK: - Data Structures & Cache
 
@@ -2454,16 +2521,46 @@ final class VirtualCursorManager {
     }
 
     private func screenBoundsContaining(_ pt: CGPoint) -> CGRect {
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 1080.0
-        for scr in NSScreen.screens {
+        let screens = NSScreen.screens
+        let mainDisplayBounds = CGDisplayBounds(CGMainDisplayID())
+        let primaryHeight = screens.first?.frame.height
+            ?? (mainDisplayBounds.height > 0 ? mainDisplayBounds.height : 1080.0)
+
+        var cgRects: [CGRect] = []
+        cgRects.reserveCapacity(screens.count)
+        for scr in screens {
             let f = scr.frame
-            let cgRect = CGRect(x: f.origin.x, y: primaryHeight - (f.origin.y + f.size.height), width: f.size.width, height: f.size.height)
-            if cgRect.insetBy(dx: -40, dy: -40).contains(pt) {
+            let cgRect = CGRect(
+                x: f.origin.x,
+                y: primaryHeight - (f.origin.y + f.size.height),
+                width: f.size.width,
+                height: f.size.height
+            )
+            if cgRect.contains(pt) {
                 return cgRect
             }
+            cgRects.append(cgRect)
         }
-        let main = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        return CGRect(x: main.origin.x, y: primaryHeight - (main.origin.y + main.size.height), width: main.size.width, height: main.size.height)
+
+        // Resolve points near display edges / secondary monitors to the closest screen in Quartz global space
+        var bestRect: CGRect? = nil
+        var bestDistSq = CGFloat.greatestFiniteMagnitude
+        for cgRect in cgRects {
+            let dx = max(cgRect.minX - pt.x, 0.0, pt.x - cgRect.maxX)
+            let dy = max(cgRect.minY - pt.y, 0.0, pt.y - cgRect.maxY)
+            let distSq = dx * dx + dy * dy
+            if distSq < bestDistSq {
+                bestDistSq = distSq
+                bestRect = cgRect
+            }
+        }
+        if let nearest = bestRect {
+            return nearest
+        }
+        if mainDisplayBounds.width > 0 && mainDisplayBounds.height > 0 {
+            return mainDisplayBounds
+        }
+        return CGRect(x: 0, y: 0, width: 1440, height: 900)
     }
 
     private func getOrCreateOnMain(windowId: Int, pid: pid_t, axWindow: AXUIElement?, windowOrigin: CGPoint) -> VirtualCursorInstance {
@@ -2941,40 +3038,204 @@ final class VirtualCursorManager {
         }
     }
 
-    func compositeIntoWindowContext(windowId: Int, windowBounds: CGRect, cg: CGContext, canvasSize: CGSize) {
-        onMain {
-            guard let inst = self.instances[windowId],
-                  (inst.isVisible && inst.opacity > 0.01) || !inst.ripples.isEmpty else {
-                return
-            }
+    @discardableResult
+    func compositeIntoWindowContext(
+        windowId: Int,
+        windowBounds: CGRect,
+        cg: CGContext,
+        canvasSize: CGSize,
+        forceForScreenshot: Bool = false
+    ) -> Bool {
+        return onMain {
+            guard self.enabled else { return false }
             let now = CACurrentMediaTime()
-            if let hRect = inst.highlightScreenRect, inst.highlightOpacity > 0.01 {
-                let localHRect = CGRect(
-                    x: hRect.origin.x - windowBounds.origin.x,
-                    y: hRect.origin.y - windowBounds.origin.y,
-                    width: hRect.width,
-                    height: hRect.height
+            if let inst = self.instances[windowId] {
+                let hasActiveVisual = (inst.isVisible && inst.opacity > 0.01) || !inst.ripples.isEmpty
+                guard forceForScreenshot || hasActiveVisual else {
+                    return false
+                }
+                inst.lastActivityTime = now
+                if let hRect = inst.highlightScreenRect, inst.highlightOpacity > 0.01 {
+                    let localHRect = CGRect(
+                        x: hRect.origin.x - windowBounds.origin.x,
+                        y: hRect.origin.y - windowBounds.origin.y,
+                        width: hRect.width,
+                        height: hRect.height
+                    )
+                    drawCodexElementHighlight(in: cg, rect: localHRect, opacity: max(inst.highlightOpacity, 0.92))
+                }
+                let anchorPt = inst.isDragging ? inst.currentScreenPt : inst.targetScreenPt
+                var localHotspot = CGPoint(
+                    x: anchorPt.x - windowBounds.origin.x,
+                    y: anchorPt.y - windowBounds.origin.y
                 )
-                drawCodexElementHighlight(in: cg, rect: localHRect, opacity: max(inst.highlightOpacity, 0.92))
+                if forceForScreenshot && (
+                    localHotspot.x < 0 || localHotspot.x > canvasSize.width ||
+                    localHotspot.y < 0 || localHotspot.y > canvasSize.height
+                ) {
+                    localHotspot = CGPoint(
+                        x: min(max(4.0, localHotspot.x), max(4.0, canvasSize.width - 4.0)),
+                        y: min(max(4.0, localHotspot.y), max(4.0, canvasSize.height - 4.0))
+                    )
+                }
+                let snap = inst.makeRenderSnapshot(
+                    hotspotInCanvas: localHotspot,
+                    now: now,
+                    deterministicForScreenshot: !inst.isDragging || forceForScreenshot
+                )
+                drawCodexCursorGraphics(in: cg, canvasSize: canvasSize, snapshot: snap)
+                return true
+            } else if forceForScreenshot {
+                let fallbackHotspot = CGPoint(
+                    x: max(4.0, canvasSize.width * 0.5),
+                    y: max(4.0, canvasSize.height * 0.5)
+                )
+                let snap = CursorRenderSnapshot(
+                    hotspotInCanvas: fallbackHotspot,
+                    currentScreenPt: CGPoint(
+                        x: windowBounds.origin.x + fallbackHotspot.x,
+                        y: windowBounds.origin.y + fallbackHotspot.y
+                    ),
+                    visibility: 1.0,
+                    opacity: 1.0,
+                    rotationDegrees: CGFloat(VirtualCursorInstance.restingRotationDeg),
+                    scootAxisDegrees: 0.0,
+                    scootRotationDegrees: 0.0,
+                    scootStretch: 1.0,
+                    velocityStretch: 1.0,
+                    pressScale: 1.0,
+                    fogScale: 1.0,
+                    isPressed: false,
+                    isDragging: false,
+                    ripples: [],
+                    scrollDirection: nil,
+                    scrollProgress: 1.0,
+                    badgeText: nil,
+                    badgeColorKind: "left",
+                    badgeOpacity: 0.0,
+                    now: now
+                )
+                drawCodexCursorGraphics(in: cg, canvasSize: canvasSize, snapshot: snap)
+                return true
             }
-            let anchorPt = inst.isDragging ? inst.currentScreenPt : inst.targetScreenPt
-            let localHotspot = CGPoint(
-                x: anchorPt.x - windowBounds.origin.x,
-                y: anchorPt.y - windowBounds.origin.y
-            )
-            let snap = inst.makeRenderSnapshot(hotspotInCanvas: localHotspot, now: now, deterministicForScreenshot: !inst.isDragging)
-            drawCodexCursorGraphics(in: cg, canvasSize: canvasSize, snapshot: snap)
+            return false
         }
     }
 }
 
 // MARK: - Window Screenshot & AX Wireframe Fallback (Point-Normalized + Optional Cursor Overlay)
 
+private typealias CGWindowListCreateImageFn = @convention(c) (
+    CGRect,
+    UInt32,
+    CGWindowID,
+    UInt32
+) -> Unmanaged<CGImage>?
+
+private let cgWindowListCreateImagePtr: CGWindowListCreateImageFn? = {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else {
+        return nil
+    }
+    return unsafeBitCast(sym, to: CGWindowListCreateImageFn.self)
+}()
+
+private let cgWindowCaptureLock = NSLock()
+private var cgWindowCaptureInFlight = false
+private let cgWindowCaptureQueue = DispatchQueue(
+    label: "com.antigravity.mac-cua-helper.cgwindow-capture",
+    qos: .userInitiated
+)
+
+func captureCGWindowImage(windowId: Int, timeoutMs: Int = 650) -> CGImage? {
+    guard windowId > 0, windowId < 1_000_000_000, let fn = cgWindowListCreateImagePtr else {
+        return nil
+    }
+
+    // Never pile up blocked SkyLight/replayd proxy threads if a prior call wedged past timeout
+    cgWindowCaptureLock.lock()
+    if cgWindowCaptureInFlight {
+        cgWindowCaptureLock.unlock()
+        return nil
+    }
+    cgWindowCaptureInFlight = true
+    cgWindowCaptureLock.unlock()
+
+    let sem = DispatchSemaphore(value: 0)
+    let resultLock = NSLock()
+    var captured: CGImage? = nil
+    let listOptionRaw = CGWindowListOption.optionIncludingWindow.rawValue
+    let imageOptionRaw = CGWindowImageOption([.boundsIgnoreFraming, .bestResolution]).rawValue
+
+    cgWindowCaptureQueue.async {
+        var resolvedImg: CGImage? = nil
+        if let unmanaged = fn(.null, listOptionRaw, CGWindowID(windowId), imageOptionRaw) {
+            let img = unmanaged.takeRetainedValue()
+            if img.width > 1 && img.height > 1 {
+                resolvedImg = img
+            }
+        }
+        resultLock.lock()
+        captured = resolvedImg
+        resultLock.unlock()
+        cgWindowCaptureLock.lock()
+        cgWindowCaptureInFlight = false
+        cgWindowCaptureLock.unlock()
+        sem.signal()
+    }
+
+    _ = sem.wait(timeout: .now() + .milliseconds(max(100, timeoutMs)))
+    resultLock.lock()
+    defer { resultLock.unlock() }
+    return captured
+}
+
+@available(macOS 14.0, *)
+func captureScreenCaptureKitWindowImage(windowId: Int, width: Int, height: Int, timeoutMs: Int) -> CGImage? {
+    guard windowId > 0, windowId < 1_000_000_000 else { return nil }
+    let sem = DispatchSemaphore(value: 0)
+    let lock = NSLock()
+    var capturedCGImage: CGImage? = nil
+    func storeCaptured(_ img: CGImage) {
+        lock.lock()
+        capturedCGImage = img
+        lock.unlock()
+    }
+    let task = Task {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+            if !Task.isCancelled, let scWin = content.windows.first(where: { Int($0.windowID) == windowId }) {
+                let filter = SCContentFilter(desktopIndependentWindow: scWin)
+                let cfg = SCStreamConfiguration()
+                // Normalize to 1:1 point resolution matching window-relative AX & click coordinates
+                cfg.width = width
+                cfg.height = height
+                cfg.showsCursor = false
+                let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+                storeCaptured(img)
+            }
+        } catch {
+            // Fall through to CGWindowListCreateImage / AX wireframe fallback
+        }
+        sem.signal()
+    }
+    let waitRes = sem.wait(timeout: .now() + .milliseconds(max(100, timeoutMs)))
+    if waitRes == .timedOut {
+        task.cancel()
+    }
+    lock.lock()
+    defer { lock.unlock() }
+    guard let img = capturedCGImage, img.width > 1 && img.height > 1 else {
+        return nil
+    }
+    return img
+}
+
 func captureWindowScreenshot(
     windowId: Int,
     windowBounds: CGRect,
     title: String,
     elements: [Int: CachedAXElement],
+    onScreen: Bool? = nil,
     includeCursor: Bool = false
 ) -> [String: Any]? {
     let targetW = max(1, Int((windowBounds.width > 0 ? windowBounds.width : 800).rounded()))
@@ -2983,28 +3244,33 @@ func captureWindowScreenshot(
     let h = max(1, min(4096, targetH))
     let scaleX = CGFloat(w) / CGFloat(targetW)
     let scaleY = CGFloat(h) / CGFloat(targetH)
+    let isWindowOnScreen = onScreen ?? isTargetWindowOnActiveSpace(windowId)
 
-    if #available(macOS 14.0, *), CGPreflightScreenCaptureAccess() {
-        let sem = DispatchSemaphore(value: 0)
+    if CGPreflightScreenCaptureAccess() {
         var capturedCGImage: CGImage? = nil
-        Task {
-            do {
-                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
-                if let scWin = content.windows.first(where: { Int($0.windowID) == windowId }) {
-                    let filter = SCContentFilter(desktopIndependentWindow: scWin)
-                    let cfg = SCStreamConfiguration()
-                    // Normalize to 1:1 point resolution matching window-relative AX & click coordinates
-                    cfg.width = w
-                    cfg.height = h
-                    cfg.showsCursor = false
-                    capturedCGImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-                }
-            } catch {
-                capturedCGImage = nil
+        var capturedSource = "screencapturekit"
+
+        if !isWindowOnScreen {
+            // Off-Space windows: avoid burning a 4s ScreenCaptureKit timeout; try WindowServer backing store first, then short SCK fallback
+            if let cgWinImg = captureCGWindowImage(windowId: windowId, timeoutMs: 650) {
+                capturedCGImage = cgWinImg
+                capturedSource = "cgwindow"
+            } else if #available(macOS 14.0, *),
+                      let scImg = captureScreenCaptureKitWindowImage(windowId: windowId, width: w, height: h, timeoutMs: 650) {
+                capturedCGImage = scImg
+                capturedSource = "screencapturekit"
             }
-            sem.signal()
+        } else {
+            if #available(macOS 14.0, *),
+               let scImg = captureScreenCaptureKitWindowImage(windowId: windowId, width: w, height: h, timeoutMs: 2200) {
+                capturedCGImage = scImg
+                capturedSource = "screencapturekit"
+            } else if let cgWinImg = captureCGWindowImage(windowId: windowId, timeoutMs: 700) {
+                capturedCGImage = cgWinImg
+                capturedSource = "cgwindow"
+            }
         }
-        _ = sem.wait(timeout: .now() + .seconds(4))
+
         if let cgImg = capturedCGImage {
             if !includeCursor && cgImg.width == w && cgImg.height == h {
                 let rep = NSBitmapImageRep(cgImage: cgImg)
@@ -3015,7 +3281,7 @@ func captureWindowScreenshot(
                         "width": w,
                         "height": h,
                         "cursorComposited": false,
-                        "source": "screencapturekit"
+                        "source": capturedSource
                     ]
                 }
             } else if let rep = NSBitmapImageRep(
@@ -3030,20 +3296,23 @@ func captureWindowScreenshot(
                 bytesPerRow: 0,
                 bitsPerPixel: 0
             ) {
+                var didComposite = false
                 onMain {
                     NSGraphicsContext.saveGraphicsState()
                     if let rawCtx = NSGraphicsContext(bitmapImageRep: rep) {
                         let cg = rawCtx.cgContext
+                        cg.interpolationQuality = .high
                         cg.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
                         if includeCursor {
                             cg.translateBy(x: 0, y: CGFloat(h))
                             cg.scaleBy(x: scaleX, y: -scaleY)
                             NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: true)
-                            VirtualCursorManager.shared.compositeIntoWindowContext(
+                            didComposite = VirtualCursorManager.shared.compositeIntoWindowContext(
                                 windowId: windowId,
                                 windowBounds: windowBounds,
                                 cg: cg,
-                                canvasSize: CGSize(width: targetW, height: targetH)
+                                canvasSize: CGSize(width: targetW, height: targetH),
+                                forceForScreenshot: true
                             )
                         }
                     }
@@ -3055,8 +3324,8 @@ func captureWindowScreenshot(
                         "base64": jpeg.base64EncodedString(),
                         "width": w,
                         "height": h,
-                        "cursorComposited": includeCursor,
-                        "source": "screencapturekit"
+                        "cursorComposited": didComposite,
+                        "source": capturedSource
                     ]
                 }
             }
@@ -3078,6 +3347,7 @@ func captureWindowScreenshot(
     ) else { return nil }
 
     var drawnCount = 0
+    var didComposite = false
     onMain {
         NSGraphicsContext.saveGraphicsState()
         if let rawCtx = NSGraphicsContext(bitmapImageRep: rep) {
@@ -3175,11 +3445,12 @@ func captureWindowScreenshot(
             }
 
             if includeCursor {
-                VirtualCursorManager.shared.compositeIntoWindowContext(
+                didComposite = VirtualCursorManager.shared.compositeIntoWindowContext(
                     windowId: windowId,
                     windowBounds: windowBounds,
                     cg: cg,
-                    canvasSize: CGSize(width: targetW, height: targetH)
+                    canvasSize: CGSize(width: targetW, height: targetH),
+                    forceForScreenshot: true
                 )
             }
         }
@@ -3192,7 +3463,7 @@ func captureWindowScreenshot(
         "base64": jpeg.base64EncodedString(),
         "width": w,
         "height": h,
-        "cursorComposited": includeCursor,
+        "cursorComposited": didComposite,
         "wireframeElementCount": drawnCount,
         "source": "ax_wireframe_fallback"
     ]
@@ -3594,6 +3865,9 @@ func triggerEditPasteViaMenuBar(pid: pid_t) -> Bool {
                     let itemTitle = (axString(item, kAXTitleAttribute as String) ?? "").lowercased()
                     // Cmd+V with no extra shift/option modifiers (cmdMods == 0 means Command only in AXMenuItem)
                     if (cmdChar == "V" && cmdMods == 0) || itemTitle == "paste" {
+                        if axBool(item, kAXEnabledAttribute as String) == false {
+                            continue
+                        }
                         if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
                             return true
                         }
@@ -3605,8 +3879,569 @@ func triggerEditPasteViaMenuBar(pid: pid_t) -> Bool {
     return false
 }
 
-func pasteWithClipboardRestore(pid: pid_t, axWindow: AXUIElement?, text: String, format: String) throws {
+private func escapeHTMLForPaste(_ s: String) -> String {
+    var out = ""
+    out.reserveCapacity(s.count)
+    for ch in s {
+        switch ch {
+        case "&": out.append("&amp;")
+        case "<": out.append("&lt;")
+        case ">": out.append("&gt;")
+        case "\"": out.append("&quot;")
+        default: out.append(ch)
+        }
+    }
+    return out
+}
+
+private func sanitizeMarkdownLinkURL(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return nil }
+    // Strip optional title suffix: https://example.com "Title"
+    let urlToken: String = {
+        if let spaceIdx = trimmed.firstIndex(where: { $0 == " " || $0 == "\t" }) {
+            return String(trimmed[..<spaceIdx])
+        }
+        return trimmed
+    }()
+    let unwrapped: String = {
+        if urlToken.hasPrefix("<") && urlToken.hasSuffix(">") && urlToken.count > 2 {
+            return String(urlToken.dropFirst().dropLast())
+        }
+        return urlToken
+    }()
+    let lower = unwrapped.lowercased()
+    if lower.hasPrefix("javascript:") || lower.hasPrefix("vbscript:") || lower.hasPrefix("data:") {
+        return nil
+    }
+    return unwrapped
+}
+
+private func makeMarkdownFont(size: CGFloat, bold: Bool, italic: Bool, monospaced: Bool) -> NSFont {
+    var font: NSFont
+    if monospaced {
+        font = NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .bold : .regular)
+    } else {
+        font = bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.systemFont(ofSize: size)
+    }
+    if italic {
+        font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
+    }
+    return font
+}
+
+private func findClosingDelimiter(_ chars: [Character], from start: Int, delim: Character, count: Int) -> Int? {
+    let n = chars.count
+    var idx = start
+    while idx + count <= n {
+        if chars[idx] == "\\" {
+            idx += 2
+            continue
+        }
+        var matched = true
+        for k in 0..<count {
+            if chars[idx + k] != delim {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            // Do not close right after whitespace
+            if idx > start && chars[idx - 1] == " " {
+                idx += 1
+                continue
+            }
+            if count == 1 && delim == "_" && idx + 1 < n && (chars[idx + 1].isLetter || chars[idx + 1].isNumber) {
+                idx += 1
+                continue
+            }
+            return idx
+        }
+        idx += 1
+    }
+    return nil
+}
+
+private func renderMarkdownInline(
+    _ input: String,
+    baseFontSize: CGFloat = 13.0,
+    forceBold: Bool = false,
+    forceItalic: Bool = false
+) -> (html: String, attributed: NSAttributedString, plain: String) {
+    let chars = Array(input)
+    let n = chars.count
+    var html = ""
+    let attributed = NSMutableAttributedString()
+    var plain = ""
+    var literalBuf = ""
+
+    let baseAttrs: [NSAttributedString.Key: Any] = [
+        .font: makeMarkdownFont(size: baseFontSize, bold: forceBold, italic: forceItalic, monospaced: false),
+        .foregroundColor: NSColor.textColor
+    ]
+
+    func flushLiteral() {
+        guard !literalBuf.isEmpty else { return }
+        html.append(escapeHTMLForPaste(literalBuf))
+        attributed.append(NSAttributedString(string: literalBuf, attributes: baseAttrs))
+        plain.append(literalBuf)
+        literalBuf.removeAll(keepingCapacity: true)
+    }
+
+    var i = 0
+    while i < n {
+        let ch = chars[i]
+
+        // 1. Backslash escape
+        if ch == "\\" && i + 1 < n {
+            let next = chars[i + 1]
+            if "\\`*_{}[]()#+-.!|>~".contains(next) {
+                literalBuf.append(next)
+                i += 2
+                continue
+            }
+        }
+
+        // 2. Inline code span (`code`)
+        if ch == "`" {
+            var tickLen = 0
+            while i + tickLen < n && chars[i + tickLen] == "`" {
+                tickLen += 1
+            }
+            var search = i + tickLen
+            var closeAt: Int? = nil
+            while search + tickLen <= n {
+                var exactMatch = true
+                for k in 0..<tickLen {
+                    if chars[search + k] != "`" {
+                        exactMatch = false
+                        break
+                    }
+                }
+                if exactMatch && (search + tickLen == n || chars[search + tickLen] != "`") {
+                    closeAt = search
+                    break
+                }
+                search += 1
+            }
+            if let closeIdx = closeAt {
+                flushLiteral()
+                let codeRaw = String(chars[(i + tickLen)..<closeIdx])
+                let codeStr = (codeRaw.count >= 2 && codeRaw.hasPrefix(" ") && codeRaw.hasSuffix(" "))
+                    ? String(codeRaw.dropFirst().dropLast())
+                    : codeRaw
+                html.append("<code>\(escapeHTMLForPaste(codeStr))</code>")
+                let codeAttrs: [NSAttributedString.Key: Any] = [
+                    .font: makeMarkdownFont(size: max(11.0, baseFontSize - 1.0), bold: forceBold, italic: forceItalic, monospaced: true),
+                    .foregroundColor: NSColor.textColor
+                ]
+                attributed.append(NSAttributedString(string: codeStr, attributes: codeAttrs))
+                plain.append(codeStr)
+                i = closeIdx + tickLen
+                continue
+            }
+        }
+
+        // 3. Inline link [text](url)
+        if ch == "[" {
+            var depth = 1
+            var j = i + 1
+            var closeBracket: Int? = nil
+            while j < n {
+                if chars[j] == "\\" {
+                    j += 2
+                    continue
+                }
+                if chars[j] == "[" {
+                    depth += 1
+                } else if chars[j] == "]" {
+                    depth -= 1
+                    if depth == 0 {
+                        closeBracket = j
+                        break
+                    }
+                }
+                j += 1
+            }
+            if let cb = closeBracket, cb + 1 < n, chars[cb + 1] == "(" {
+                var pDepth = 1
+                var k = cb + 2
+                var closeParen: Int? = nil
+                while k < n {
+                    if chars[k] == "\\" {
+                        k += 2
+                        continue
+                    }
+                    if chars[k] == "(" {
+                        pDepth += 1
+                    } else if chars[k] == ")" {
+                        pDepth -= 1
+                        if pDepth == 0 {
+                            closeParen = k
+                            break
+                        }
+                    }
+                    k += 1
+                }
+                if let cp = closeParen {
+                    flushLiteral()
+                    let labelStr = String(chars[(i + 1)..<cb])
+                    let rawHref = String(chars[(cb + 2)..<cp])
+                    let renderedLabel = renderMarkdownInline(
+                        labelStr,
+                        baseFontSize: baseFontSize,
+                        forceBold: forceBold,
+                        forceItalic: forceItalic
+                    )
+                    if let safeHref = sanitizeMarkdownLinkURL(rawHref) {
+                        html.append("<a href=\"\(escapeHTMLForPaste(safeHref))\">\(renderedLabel.html)</a>")
+                        let linkAttr = NSMutableAttributedString(attributedString: renderedLabel.attributed)
+                        let fullRange = NSRange(location: 0, length: linkAttr.length)
+                        linkAttr.addAttribute(.foregroundColor, value: NSColor.linkColor, range: fullRange)
+                        linkAttr.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: fullRange)
+                        if let urlObj = URL(string: safeHref) {
+                            linkAttr.addAttribute(.link, value: urlObj, range: fullRange)
+                        } else {
+                            linkAttr.addAttribute(.link, value: safeHref, range: fullRange)
+                        }
+                        attributed.append(linkAttr)
+                    } else {
+                        html.append(renderedLabel.html)
+                        attributed.append(renderedLabel.attributed)
+                    }
+                    plain.append(renderedLabel.plain)
+                    i = cp + 1
+                    continue
+                }
+            }
+        }
+
+        // 4. Emphasis (**bold**, *italic*, ***bold+italic***, __bold__, _italic_)
+        if ch == "*" || ch == "_" {
+            let prevIsWord = i > 0 && (chars[i - 1].isLetter || chars[i - 1].isNumber)
+            let allowOpen = (ch == "*") || !prevIsWord
+
+            if allowOpen {
+                if i + 3 < n && chars[i + 1] == ch && chars[i + 2] == ch && chars[i + 3] != " " {
+                    if let closeIdx = findClosingDelimiter(chars, from: i + 3, delim: ch, count: 3), closeIdx > i + 3 {
+                        flushLiteral()
+                        let inner = String(chars[(i + 3)..<closeIdx])
+                        let sub = renderMarkdownInline(inner, baseFontSize: baseFontSize, forceBold: true, forceItalic: true)
+                        html.append("<strong><em>\(sub.html)</em></strong>")
+                        attributed.append(sub.attributed)
+                        plain.append(sub.plain)
+                        i = closeIdx + 3
+                        continue
+                    }
+                }
+                if i + 2 < n && chars[i + 1] == ch && chars[i + 2] != ch && chars[i + 2] != " " {
+                    if let closeIdx = findClosingDelimiter(chars, from: i + 2, delim: ch, count: 2), closeIdx > i + 2 {
+                        flushLiteral()
+                        let inner = String(chars[(i + 2)..<closeIdx])
+                        let sub = renderMarkdownInline(inner, baseFontSize: baseFontSize, forceBold: true, forceItalic: forceItalic)
+                        html.append("<strong>\(sub.html)</strong>")
+                        attributed.append(sub.attributed)
+                        plain.append(sub.plain)
+                        i = closeIdx + 2
+                        continue
+                    }
+                }
+                if i + 1 < n && chars[i + 1] != ch && chars[i + 1] != " " {
+                    if let closeIdx = findClosingDelimiter(chars, from: i + 1, delim: ch, count: 1), closeIdx > i + 1 {
+                        flushLiteral()
+                        let inner = String(chars[(i + 1)..<closeIdx])
+                        let sub = renderMarkdownInline(inner, baseFontSize: baseFontSize, forceBold: forceBold, forceItalic: true)
+                        html.append("<em>\(sub.html)</em>")
+                        attributed.append(sub.attributed)
+                        plain.append(sub.plain)
+                        i = closeIdx + 1
+                        continue
+                    }
+                }
+            }
+        }
+
+        literalBuf.append(ch)
+        i += 1
+    }
+
+    flushLiteral()
+    return (html: html, attributed: attributed, plain: plain)
+}
+
+private func parseUnorderedListMarker(_ line: String) -> String? {
+    let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+    guard let first = trimmed.first, (first == "-" || first == "*" || first == "+") else {
+        return nil
+    }
+    let after = trimmed.dropFirst()
+    guard let sep = after.first, (sep == " " || sep == "\t") else {
+        return nil
+    }
+    return String(after.drop(while: { $0 == " " || $0 == "\t" }))
+}
+
+private func parseOrderedListMarker(_ line: String) -> (number: Int, content: String)? {
+    let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+    let digits = trimmed.prefix(while: { $0.isNumber })
+    guard !digits.isEmpty, digits.count <= 9, let num = Int(digits) else {
+        return nil
+    }
+    let rest = trimmed.dropFirst(digits.count)
+    guard let punct = rest.first, (punct == "." || punct == ")") else {
+        return nil
+    }
+    let afterPunct = rest.dropFirst()
+    guard let sep = afterPunct.first, (sep == " " || sep == "\t") else {
+        return nil
+    }
+    return (number: num, content: String(afterPunct.drop(while: { $0 == " " || $0 == "\t" })))
+}
+
+private func parseATXHeading(_ line: String) -> (level: Int, content: String)? {
+    let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+    let hashes = trimmed.prefix(while: { $0 == "#" })
+    let level = hashes.count
+    guard level >= 1 && level <= 6 else { return nil }
+    let after = trimmed.dropFirst(level)
+    if after.isEmpty {
+        return (level: level, content: "")
+    }
+    guard let sep = after.first, (sep == " " || sep == "\t") else {
+        return nil
+    }
+    var content = String(after.trimmingCharacters(in: .whitespaces))
+    // Strip optional closing ATX hashes ("## Title ##")
+    if let spaceHashRange = content.range(of: #"\s+#+\s*$"#, options: .regularExpression) {
+        content = String(content[..<spaceHashRange.lowerBound])
+    }
+    return (level: level, content: content)
+}
+
+func convertMarkdownForPasteboard(_ markdown: String) -> (html: String, attributed: NSAttributedString, plainText: String) {
+    let normalized = markdown
+        .replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+    let lines = normalized.components(separatedBy: "\n")
+
+    var htmlBlocks: [String] = []
+    let fullAttr = NSMutableAttributedString()
+    var plainBlocks: [String] = []
+
+    func appendBlock(html: String, attr: NSAttributedString, plain: String) {
+        htmlBlocks.append(html)
+        if fullAttr.length > 0 {
+            fullAttr.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 13.0)]))
+        }
+        fullAttr.append(attr)
+        plainBlocks.append(plain)
+    }
+
+    var idx = 0
+    let total = lines.count
+    let headingSizes: [CGFloat] = [24.0, 20.0, 17.0, 15.0, 14.0, 13.0]
+
+    while idx < total {
+        let line = lines[idx]
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+        if trimmed.isEmpty {
+            idx += 1
+            continue
+        }
+
+        // 1. Fenced code block (``` or ~~~)
+        if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+            let fenceChar = trimmed.first!
+            let fenceMarker = String(repeating: fenceChar, count: 3)
+            let info = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+            let lang = info.components(separatedBy: .whitespaces).first ?? ""
+            idx += 1
+            var codeLines: [String] = []
+            while idx < total {
+                let candidate = lines[idx]
+                if candidate.trimmingCharacters(in: .whitespaces).hasPrefix(fenceMarker) {
+                    idx += 1
+                    break
+                }
+                codeLines.append(candidate)
+                idx += 1
+            }
+            let codeBody = codeLines.joined(separator: "\n")
+            let langAttr = lang.isEmpty ? "" : " class=\"language-\(escapeHTMLForPaste(lang))\""
+            let blockHtml = "<pre><code\(langAttr)>\(escapeHTMLForPaste(codeBody))</code></pre>"
+            let blockAttr = NSAttributedString(
+                string: codeBody,
+                attributes: [
+                    .font: makeMarkdownFont(size: 12.0, bold: false, italic: false, monospaced: true),
+                    .foregroundColor: NSColor.textColor
+                ]
+            )
+            appendBlock(html: blockHtml, attr: blockAttr, plain: codeBody)
+            continue
+        }
+
+        // 2. ATX Heading (# .. ######)
+        if let heading = parseATXHeading(line) {
+            let inline = renderMarkdownInline(
+                heading.content,
+                baseFontSize: headingSizes[heading.level - 1],
+                forceBold: true,
+                forceItalic: false
+            )
+            appendBlock(
+                html: "<h\(heading.level)>\(inline.html)</h\(heading.level)>",
+                attr: inline.attributed,
+                plain: inline.plain
+            )
+            idx += 1
+            continue
+        }
+
+        // 3. Blockquote (> ...)
+        if trimmed.hasPrefix(">") {
+            var quoteHtmlLines: [String] = []
+            let quoteAttr = NSMutableAttributedString()
+            var quotePlainLines: [String] = []
+
+            while idx < total {
+                let qTrim = lines[idx].trimmingCharacters(in: .whitespaces)
+                guard qTrim.hasPrefix(">") else { break }
+                var inner = String(qTrim.dropFirst())
+                if inner.hasPrefix(" ") { inner.removeFirst() }
+                let rendered = renderMarkdownInline(inner, baseFontSize: 13.0, forceBold: false, forceItalic: true)
+                quoteHtmlLines.append(rendered.html)
+                if quoteAttr.length > 0 {
+                    quoteAttr.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 13.0)]))
+                }
+                quoteAttr.append(rendered.attributed)
+                quotePlainLines.append(rendered.plain)
+                idx += 1
+            }
+            appendBlock(
+                html: "<blockquote><p>\(quoteHtmlLines.joined(separator: "<br />"))</p></blockquote>",
+                attr: quoteAttr,
+                plain: quotePlainLines.joined(separator: "\n")
+            )
+            continue
+        }
+
+        // 4. Unordered list (- / * / +)
+        if parseUnorderedListMarker(line) != nil {
+            var itemHtmls: [String] = []
+            let listAttr = NSMutableAttributedString()
+            var itemPlains: [String] = []
+
+            while idx < total, let itemContent = parseUnorderedListMarker(lines[idx]) {
+                let rendered = renderMarkdownInline(itemContent, baseFontSize: 13.0)
+                itemHtmls.append("<li>\(rendered.html)</li>")
+                if listAttr.length > 0 {
+                    listAttr.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 13.0)]))
+                }
+                listAttr.append(NSAttributedString(string: "• ", attributes: [
+                    .font: NSFont.systemFont(ofSize: 13.0),
+                    .foregroundColor: NSColor.textColor
+                ]))
+                listAttr.append(rendered.attributed)
+                itemPlains.append("- \(rendered.plain)")
+                idx += 1
+            }
+            appendBlock(
+                html: "<ul>\(itemHtmls.joined())</ul>",
+                attr: listAttr,
+                plain: itemPlains.joined(separator: "\n")
+            )
+            continue
+        }
+
+        // 5. Ordered list (1. / 1))
+        if parseOrderedListMarker(line) != nil {
+            var itemHtmls: [String] = []
+            let listAttr = NSMutableAttributedString()
+            var itemPlains: [String] = []
+            var itemOrdinal = 1
+
+            while idx < total, let item = parseOrderedListMarker(lines[idx]) {
+                if itemHtmls.isEmpty {
+                    itemOrdinal = item.number
+                }
+                let rendered = renderMarkdownInline(item.content, baseFontSize: 13.0)
+                itemHtmls.append("<li>\(rendered.html)</li>")
+                if listAttr.length > 0 {
+                    listAttr.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 13.0)]))
+                }
+                listAttr.append(NSAttributedString(string: "\(itemOrdinal). ", attributes: [
+                    .font: NSFont.systemFont(ofSize: 13.0),
+                    .foregroundColor: NSColor.textColor
+                ]))
+                listAttr.append(rendered.attributed)
+                itemPlains.append("\(itemOrdinal). \(rendered.plain)")
+                itemOrdinal += 1
+                idx += 1
+            }
+            appendBlock(
+                html: "<ol>\(itemHtmls.joined())</ol>",
+                attr: listAttr,
+                plain: itemPlains.joined(separator: "\n")
+            )
+            continue
+        }
+
+        // 6. Paragraph (consecutive regular lines)
+        var paraHtmlLines: [String] = []
+        let paraAttr = NSMutableAttributedString()
+        var paraPlainLines: [String] = []
+
+        while idx < total {
+            let pLine = lines[idx]
+            let pTrim = pLine.trimmingCharacters(in: .whitespaces)
+            if pTrim.isEmpty
+                || pTrim.hasPrefix("```")
+                || pTrim.hasPrefix("~~~")
+                || pTrim.hasPrefix(">")
+                || parseATXHeading(pLine) != nil
+                || parseUnorderedListMarker(pLine) != nil
+                || parseOrderedListMarker(pLine) != nil {
+                break
+            }
+            let rendered = renderMarkdownInline(pTrim, baseFontSize: 13.0)
+            paraHtmlLines.append(rendered.html)
+            if paraAttr.length > 0 {
+                paraAttr.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 13.0)]))
+            }
+            paraAttr.append(rendered.attributed)
+            paraPlainLines.append(rendered.plain)
+            idx += 1
+        }
+
+        if !paraHtmlLines.isEmpty {
+            appendBlock(
+                html: "<p>\(paraHtmlLines.joined(separator: "<br />"))</p>",
+                attr: paraAttr,
+                plain: paraPlainLines.joined(separator: "\n")
+            )
+        } else {
+            idx += 1
+        }
+    }
+
+    let finalHtml = htmlBlocks.joined(separator: "\n")
+    let finalPlain = plainBlocks.isEmpty ? markdown : plainBlocks.joined(separator: "\n\n")
+    return (html: finalHtml, attributed: fullAttr, plainText: finalPlain)
+}
+
+func pasteWithClipboardRestore(
+    pid: pid_t,
+    axWindow: AXUIElement?,
+    targetElement: AXUIElement? = nil,
+    text: String,
+    format: String,
+    activateWindow: Bool = false
+) throws {
     let fmt = format.lowercased()
+    let isMarkdown = (fmt == "md" || fmt == "markdown")
+    let isRichPaste = (fmt == "html" || isMarkdown)
+    var plainFallbackText = text
 
     // 1. Snapshot current clipboard items and write requested payload on main thread
     let savedSnapshot: [[(NSPasteboard.PasteboardType, Data)]] = onMain {
@@ -3627,12 +4462,52 @@ func pasteWithClipboardRestore(pid: pid_t, axWindow: AXUIElement?, text: String,
         }
 
         pb.clearContents()
-        if fmt == "html" {
+        if isMarkdown {
+            let converted = convertMarkdownForPasteboard(text)
+            plainFallbackText = converted.plainText
+            let item = NSPasteboardItem()
+            let htmlDoc = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>\(converted.html)</body></html>"
+            if let htmlData = htmlDoc.data(using: .utf8) {
+                item.setData(htmlData, forType: .html)
+                if let htmlAttr = try? NSAttributedString(
+                    data: htmlData,
+                    options: [
+                        .documentType: NSAttributedString.DocumentType.html,
+                        .characterEncoding: String.Encoding.utf8.rawValue
+                    ],
+                    documentAttributes: nil
+                ), htmlAttr.length > 0,
+                   let rtfData = htmlAttr.rtf(from: NSRange(location: 0, length: htmlAttr.length), documentAttributes: [:]) {
+                    item.setData(rtfData, forType: .rtf)
+                }
+            }
+            if item.data(forType: .rtf) == nil && converted.attributed.length > 0,
+               let fallbackRtf = converted.attributed.rtf(
+                   from: NSRange(location: 0, length: converted.attributed.length),
+                   documentAttributes: [:]
+               ) {
+                item.setData(fallbackRtf, forType: .rtf)
+            }
+            item.setString(converted.plainText, forType: .string)
+            pb.writeObjects([item])
+        } else if fmt == "html" {
             let item = NSPasteboardItem()
             if let htmlData = text.data(using: .utf8) {
                 item.setData(htmlData, forType: .html)
+                if let htmlAttr = try? NSAttributedString(
+                    data: htmlData,
+                    options: [
+                        .documentType: NSAttributedString.DocumentType.html,
+                        .characterEncoding: String.Encoding.utf8.rawValue
+                    ],
+                    documentAttributes: nil
+                ), htmlAttr.length > 0,
+                   let rtfData = htmlAttr.rtf(from: NSRange(location: 0, length: htmlAttr.length), documentAttributes: [:]) {
+                    item.setData(rtfData, forType: .rtf)
+                }
             }
             let plainFallback = text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            plainFallbackText = plainFallback
             item.setString(plainFallback, forType: .string)
             pb.writeObjects([item])
         } else {
@@ -3659,30 +4534,55 @@ func pasteWithClipboardRestore(pid: pid_t, axWindow: AXUIElement?, text: String,
         }
     }
 
-    // 2. For plain text / markdown, check if focused element inside target window accepts direct AXSelectedText insertion first
-    if fmt != "html" {
-        let axApp = AXUIElementCreateApplication(pid)
-        if let focusedRef = axCopyAttr(axApp, kAXFocusedUIElementAttribute as String) {
-            let focusedEl = focusedRef as! AXUIElement
-            var settable: DarwinBoolean = false
-            if AXUIElementIsAttributeSettable(focusedEl, kAXSelectedTextAttribute as CFString, &settable) == .success && settable.boolValue {
-                if AXUIElementSetAttributeValue(focusedEl, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
-                    Thread.sleep(forTimeInterval: 0.05)
-                    return
-                }
+    if activateWindow && !isScreenLocked() {
+        if let axW = axWindow {
+            _ = AXUIElementPerformAction(axW, kAXRaiseAction as CFString)
+        }
+        NSRunningApplication(processIdentifier: pid)?.activate()
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+
+    let axApp = AXUIElementCreateApplication(pid)
+    let resolvedFocusedEl: AXUIElement? = targetElement ?? {
+        guard let focusedRef = axCopyAttr(axApp, kAXFocusedUIElementAttribute as String) else { return nil }
+        return (focusedRef as! AXUIElement)
+    }()
+
+    // 2. For plain text, check if focused element inside target window accepts direct AXSelectedText insertion first
+    if !isRichPaste, let focusedEl = resolvedFocusedEl {
+        var settable: DarwinBoolean = false
+        if AXUIElementIsAttributeSettable(focusedEl, kAXSelectedTextAttribute as CFString, &settable) == .success && settable.boolValue {
+            if AXUIElementSetAttributeValue(focusedEl, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
+                Thread.sleep(forTimeInterval: 0.05)
+                return
             }
         }
     }
 
-    // 3. Trigger background menu bar Edit -> Paste (works even when app is in the background!)
+    // 3. Ensure target window is main within its app, then trigger background menu bar Edit -> Paste
+    if let axW = axWindow {
+        _ = AXUIElementSetAttributeValue(axW, kAXMainAttribute as CFString, kCFBooleanTrue)
+    }
     if triggerEditPasteViaMenuBar(pid: pid) {
         Thread.sleep(forTimeInterval: 0.14)
         return
     }
 
-    // 4. Fallback to Cmd+V sent to pid
-    try postKeyChord(pid: pid, chord: "cmd+v")
+    // 4. Fallback to Cmd+V sent to pid (and AXSelectedText plain fallback if inactive AppKit window ignores background Cmd+V)
+    let prePasteValue = resolvedFocusedEl.flatMap { axString($0, kAXValueAttribute as String) }
+    try postKeyChord(pid: pid, chord: "cmd+v", globalTap: activateWindow && !isScreenLocked())
     Thread.sleep(forTimeInterval: 0.14)
+
+    if isRichPaste, let focusedEl = resolvedFocusedEl {
+        let postPasteValue = axString(focusedEl, kAXValueAttribute as String)
+        if postPasteValue == prePasteValue {
+            var settable: DarwinBoolean = false
+            if AXUIElementIsAttributeSettable(focusedEl, kAXSelectedTextAttribute as CFString, &settable) == .success && settable.boolValue {
+                _ = AXUIElementSetAttributeValue(focusedEl, kAXSelectedTextAttribute as CFString, plainFallbackText as CFTypeRef)
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+    }
 }
 
 // MARK: - Lookup Cached Element & Target Visual Anchor
@@ -3742,6 +4642,7 @@ func handleRequest(_ req: [String: Any]) throws -> Any {
             "axTrusted": AXIsProcessTrusted(),
             "screenCaptureAccess": CGPreflightScreenCaptureAccess(),
             "screenLocked": isScreenLocked(),
+            "displaySleepPrevented": DisplaySleepAssertionManager.shared.isPreventingDisplaySleep,
             "displays": getDisplaysInfo()
         ]
 
@@ -3759,19 +4660,24 @@ func handleRequest(_ req: [String: Any]) throws -> Any {
         }
         return [
             "axTrusted": axTrusted,
-            "screenCaptureAccess": screenAccess
+            "screenCaptureAccess": screenAccess,
+            "screenLocked": isScreenLocked(),
+            "displaySleepPrevented": DisplaySleepAssertionManager.shared.isPreventingDisplaySleep
         ]
 
     case "get_displays":
+        DisplaySleepAssertionManager.shared.touchActivity()
         return ["displays": getDisplaysInfo()]
 
     case "list_apps":
+        DisplaySleepAssertionManager.shared.touchActivity()
         let runningOnly = asBool(params["runningOnly"]) ?? false
         let all = listAppsWithWindows()
         let filtered = runningOnly ? all.filter { ($0["isRunning"] as? Bool) == true } : all
         return ["apps": filtered]
 
     case "launch_app":
+        DisplaySleepAssertionManager.shared.touchActivity()
         guard let appQuery = params["app"] as? String, !appQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw NSError(domain: "MacCUAHelper", code: 400, userInfo: [NSLocalizedDescriptionKey: "Missing required parameter 'app'"])
         }
@@ -3790,11 +4696,13 @@ func handleRequest(_ req: [String: Any]) throws -> Any {
         ]
 
     case "list_windows":
+        DisplaySleepAssertionManager.shared.touchActivity()
         let appFilter = params["app"] as? String
         let includeMinimized = asBool(params["includeMinimized"]) ?? true
         return ["windows": enumerateWindows(appFilter: appFilter, includeMinimized: includeMinimized)]
 
     case "manage_windows":
+        DisplaySleepAssertionManager.shared.touchActivity()
         guard let ops = params["operations"] as? [[String: Any]] else {
             throw NSError(domain: "MacCUAHelper", code: 400, userInfo: [NSLocalizedDescriptionKey: "Missing 'operations' array"])
         }
@@ -3943,6 +4851,7 @@ func handleRequest(_ req: [String: Any]) throws -> Any {
         return ["results": opResults]
 
     case "get_window_state":
+        DisplaySleepAssertionManager.shared.touchActivity()
         let wid = asInt(params["windowId"])
         let appQuery = params["app"] as? String
         let winTitle = params["windowTitle"] as? String
@@ -4012,6 +4921,7 @@ func handleRequest(_ req: [String: Any]) throws -> Any {
                 windowBounds: winBounds,
                 title: winTitleActual,
                 elements: walked.elements,
+                onScreen: resolved.windowMeta["onScreen"] as? Bool,
                 includeCursor: includeCursor
             ) {
                 resp["screenshot"] = shot
@@ -4020,6 +4930,7 @@ func handleRequest(_ req: [String: Any]) throws -> Any {
         return resp
 
     case "perform_action":
+        DisplaySleepAssertionManager.shared.touchActivity()
         let wid = asInt(params["windowId"])
         let appQuery = params["app"] as? String
         let winTitle = params["windowTitle"] as? String
@@ -4487,13 +5398,20 @@ func handleRequest(_ req: [String: Any]) throws -> Any {
                 showCursor: showCursor
             )
 
-            try pasteWithClipboardRestore(pid: resolved.pid, axWindow: resolved.axWindow, text: text, format: format)
+            try pasteWithClipboardRestore(
+                pid: resolved.pid,
+                axWindow: resolved.axWindow,
+                targetElement: targetEntry?.element,
+                text: text,
+                format: format,
+                activateWindow: asBool(params["activateWindow"]) ?? false
+            )
             return withCursorMeta(["ok": true, "windowId": resolved.windowId, "clipboardRestored": true])
 
         case "scroll":
             let dir = ((params["direction"] as? String) ?? "down").lowercased()
             let pixels: Int32 = {
-                if let px = asInt(params["pixels"]) { return Int32(px) }
+                if let px = asInt(params["pixels"]) ?? asInt(params["amount"]) { return Int32(px) }
                 let pages = asDouble(params["pages"]) ?? 1.0
                 return Int32((pages * 360.0).rounded())
             }()
@@ -4539,8 +5457,9 @@ func handleRequest(_ req: [String: Any]) throws -> Any {
                 }
             }()
 
+            let screenLocked = isScreenLocked()
             let activateWin = asBool(params["activateWindow"]) ?? false
-            if activateWin {
+            if activateWin && !screenLocked {
                 if let axWin = resolved.axWindow {
                     _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
                 }
@@ -4548,7 +5467,7 @@ func handleRequest(_ req: [String: Any]) throws -> Any {
                 Thread.sleep(forTimeInterval: 0.05)
             }
 
-            let useGlobalTap = activateWin || isWindowTopmostAtPoint(windowId: resolved.windowId, screenPt: targetPt)
+            let useGlobalTap = !screenLocked && (activateWin || isWindowTopmostAtPoint(windowId: resolved.windowId, screenPt: targetPt))
             if useGlobalTap {
                 hidCursorLock.lock()
                 do {
@@ -4568,7 +5487,21 @@ func handleRequest(_ req: [String: Any]) throws -> Any {
                     }
                 }
             } else {
-                // Target window is occluded or on another Space -> post directly to target PID so covering windows are never scrolled
+                // Target window is occluded, on another Space, or screen is locked -> post directly to target PID so global HID tap / cursor warp is never touched
+                guard resolved.pid > 0 else {
+                    if screenLocked {
+                        throw NSError(
+                            domain: "MacCUAHelper",
+                            code: 423,
+                            userInfo: [NSLocalizedDescriptionKey: "Cannot scroll window \(resolved.windowId): macOS screen is locked and no target PID is available for background scroll delivery"]
+                        )
+                    }
+                    throw NSError(
+                        domain: "MacCUAHelper",
+                        code: 422,
+                        userInfo: [NSLocalizedDescriptionKey: "Cannot scroll window \(resolved.windowId): no valid target PID"]
+                    )
+                }
                 let src = CGEventSource(stateID: .hidSystemState)
                 if let move = makeWindowTargetedMouseEvent(
                     source: src,
@@ -4581,13 +5514,29 @@ func handleRequest(_ req: [String: Any]) throws -> Any {
                 ) {
                     move.postToPid(resolved.pid)
                 }
-                if let wheel = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
-                    wheel.location = targetPt
-                    if resolved.windowId > 0 && resolved.windowId < 1_000_000_000 {
-                        wheel.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(resolved.windowId))
-                        wheel.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(resolved.windowId))
-                    }
-                    wheel.postToPid(resolved.pid)
+                guard let wheel = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else {
+                    throw NSError(
+                        domain: "MacCUAHelper",
+                        code: screenLocked ? 423 : 500,
+                        userInfo: [NSLocalizedDescriptionKey: screenLocked
+                            ? "Cannot scroll window \(resolved.windowId): macOS screen is locked and background scroll event synthesis failed"
+                            : "Failed to synthesize scroll wheel CGEvent for window \(resolved.windowId)"]
+                    )
+                }
+                wheel.location = targetPt
+                if resolved.windowId > 0 && resolved.windowId < 1_000_000_000 {
+                    wheel.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(resolved.windowId))
+                    wheel.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(resolved.windowId))
+                }
+                wheel.postToPid(resolved.pid)
+                if screenLocked {
+                    return withCursorMeta([
+                        "ok": true,
+                        "windowId": resolved.windowId,
+                        "screenLocked": true,
+                        "mechanism": "pid_background",
+                        "note": "macOS screen is locked; delivered background PID scroll without global HID tap"
+                    ])
                 }
             }
             return withCursorMeta(["ok": true, "windowId": resolved.windowId])
@@ -4792,6 +5741,7 @@ func handleRequest(_ req: [String: Any]) throws -> Any {
             return VirtualCursorManager.shared.getFullState()
 
         case "move", "hover", "highlight":
+            DisplaySleepAssertionManager.shared.touchActivity()
             let wid = asInt(params["windowId"])
             let appQ = params["app"] as? String
             let winTitle = params["windowTitle"] as? String
@@ -4915,6 +5865,7 @@ struct MacCUAHelperMain {
         signal(SIGINT, SIG_IGN)
         let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         termSrc.setEventHandler {
+            DisplaySleepAssertionManager.shared.releaseAssertion()
             VirtualCursorManager.shared.shutdownAll()
             exit(0)
         }
@@ -4923,6 +5874,7 @@ struct MacCUAHelperMain {
 
         let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         intSrc.setEventHandler {
+            DisplaySleepAssertionManager.shared.releaseAssertion()
             VirtualCursorManager.shared.shutdownAll()
             exit(0)
         }
@@ -4953,6 +5905,7 @@ struct MacCUAHelperMain {
                 }
             }
             _ = inFlight.wait(timeout: .now() + .seconds(2))
+            DisplaySleepAssertionManager.shared.releaseAssertion()
             VirtualCursorManager.shared.shutdownAll()
             exit(0)
         }

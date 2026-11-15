@@ -458,12 +458,20 @@ textarea:focus-visible {
 
 .companion-pill #bridge-pill-text {
   display: none;
+  font-size: 10.5px;
+  white-space: nowrap;
 }
 
 .companion-pill.offline {
+  width: auto;
+  padding: 0 7px;
   background: var(--tonal-amber-bg);
   border-color: rgba(253, 214, 99, 0.25);
   color: var(--accent-amber);
+}
+
+.companion-pill.offline #bridge-pill-text {
+  display: inline;
 }
 
 .companion-pill.offline .companion-dot {
@@ -472,12 +480,11 @@ textarea:focus-visible {
 
 @media (min-width: 430px) {
   .companion-pill.offline {
-    width: auto;
     padding: 0 9px;
   }
 
   .companion-pill.offline #bridge-pill-text {
-    display: inline;
+    font-size: 11px;
   }
 }
 
@@ -900,6 +907,13 @@ html[data-theme="light"] .glass-textarea {
   animation: gentlePulse 1.8s ease-in-out infinite;
 }
 
+.live-control-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .take-control-btn {
   padding: 3.5px 9px;
   border-radius: 999px;
@@ -910,6 +924,12 @@ html[data-theme="light"] .glass-textarea {
   font-weight: 600;
   cursor: pointer;
   flex-shrink: 0;
+}
+
+.take-control-btn.subtle {
+  background: transparent;
+  color: var(--text-secondary);
+  border-color: var(--border-subtle);
 }
 
 .take-control-btn:hover {
@@ -1484,14 +1504,57 @@ html[data-theme="light"] .glass-textarea {
 
 .tool-card {
   display: flex;
-  align-items: center;
-  gap: 7px;
+  flex-direction: column;
+  gap: 4px;
   padding: 5px 10px;
   border-radius: 10px;
   background: var(--surface-1);
   border: 1px solid var(--border-subtle);
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+.tool-card-header {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+}
+
+.tool-card.has-details {
+  cursor: pointer;
+}
+
+.tool-card.has-details:hover {
+  border-color: var(--border-strong);
+}
+
+.tool-card-chevron {
+  margin-left: auto;
+  flex-shrink: 0;
+  opacity: 0.6;
+  transition: transform 0.15s ease;
+}
+
+.tool-card.expanded .tool-card-chevron {
+  transform: rotate(180deg);
+}
+
+.tool-card-details {
+  margin: 2px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-canvas, rgba(0, 0, 0, 0.25));
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
 }
 
 .tool-indicator {

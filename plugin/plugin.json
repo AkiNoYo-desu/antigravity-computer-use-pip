@@ -2,12 +2,12 @@
   "name": "antigravity-computer-use",
   "displayName": "Antigravity Computer Control",
   "version": "3.0.0",
-  "description": "Codex-parity macOS desktop, multi-window, and live Chromium/Safari browser control via the computer-use MCP server and Antigravity in Chrome Side Panel extension.",
+  "description": "Codex-parity macOS desktop, multi-window, and live Chrome/Brave/Safari control via the computer-use MCP server and Antigravity Chrome Side Panel. Handles user-open browser tabs (ext-tab-<id>), multi-app desktop automation, and live 60fps virtual cursor overlays.",
   "logo": "assets/logo.png",
   "repository": "https://github.com/Cassius-stack/antigravity-codex-computer-control",
   "suggestedPrompts": [
-    "Open Calculator and Notes, tile them side by side with manage_windows, and watch the virtual cursor compute 37 × 24",
-    "List my open browser tabs, group research tabs into a color-coded Tab Group, and summarize the top results",
-    "Open Hacker News in an Antigravity Tab Group, inspect console/network activity, and clean up scratch tabs when done"
+    "Open Calculator and Notes, arrange them side by side with manage_windows, and use window_action or js (`cua`) to compute 37 × 24",
+    "Inspect my open browser tabs with browser_list, group research tabs with browser_manage, and summarize the top pages",
+    "Inspect the active tab (`ext-tab-<id>` in Side Panel or browser_open_tab), check console/network/DOM with browser_tab_action, and run finalize_session when done"
   ]
 }

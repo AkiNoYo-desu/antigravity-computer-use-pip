@@ -71,6 +71,7 @@ function launchNativeHostWithRealExtension({
   initialTabs = [],
   initialLocalStorage = {},
   onDebuggerCommand = null,
+  onDebuggerAttach = null,
   extraHostEnv = {},
 }) {
   const hostScript = path.join(PROJECT_ROOT, "bin", "antigravity-native-host.mjs");
@@ -380,6 +381,9 @@ function launchNativeHostWithRealExtension({
     },
     debugger: {
       attach: async (Debuggee, _version) => {
+        if (onDebuggerAttach) {
+          await onDebuggerAttach(Debuggee);
+        }
         const key = Debuggee.tabId != null ? `tab:${Debuggee.tabId}` : `target:${Debuggee.targetId}`;
         if (Debuggee.tabId != null) {
           const tab = tabs.get(Debuggee.tabId);
@@ -3849,15 +3853,85 @@ rl.on("line", async (line) => {
       const r4 = await requestPerm(sid, {
         toolCallId: "tc-mcp-4",
         name: "call_mcp_tool",
-        args: { Arguments: { steps: [{ kind: "browser_action", tab_id: "ext-tab-77", action: "scroll", direction: "down" }] }, ServerName: "computer-use", ToolName: "batch_execute" },
+        args: {
+          Arguments: {
+            steps: [
+              { kind: "browser_tab_state", tab_id: "ext-tab-77" },
+              { kind: "browser_tab_action", tab_id: "ext-tab-77", action: "scroll", direction: "down" },
+              { kind: "browser_open_tab", url: "https://example.test" },
+              { kind: "browser_manage", action: "status" },
+              { kind: "get_window_state", window_id: 1 },
+            ],
+          },
+          ServerName: "computer-use",
+          ToolName: "batch_execute",
+        },
       });
-      const outcomes = [r1, r2, r3, r4].map((r) => r?.outcome?.optionId).join(",");
+      const r5 = await requestPerm(sid, {
+        toolCallId: "tc-mcp-5",
+        name: "call_mcp_tool",
+        args: {
+          Arguments: {
+            code: 'const tab = await cua.getBrowserTab("ext-tab-77", { emit: false }); await tab.scroll(null, "down", 1);',
+          },
+          ServerName: "computer-use",
+          ToolName: "js",
+        },
+      });
+      const outcomes = [r1, r2, r3, r4, r5].map((r) => r?.outcome?.optionId).join(",");
       send({
         jsonrpc: "2.0",
         method: "session/update",
         params: {
           sessionId: sid,
           update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "BrowserOutcomes=" + outcomes + " | ContextHasExtTab=" + text.includes("ext-tab-77") } },
+        },
+      });
+      send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text.includes("Verify privileged batch steps and desktop js prompt")) {
+      const batchKinds = ["window_action", "launch_app", "manage_windows", "cursor_control"];
+      const batchOutcomes = [];
+      for (let i = 0; i < batchKinds.length; i++) {
+        const res = await requestPerm(sid, {
+          toolCallId: "tc-priv-batch-" + i,
+          name: "call_mcp_tool",
+          args: {
+            Arguments: { steps: [{ kind: batchKinds[i], window_id: 1 }] },
+            ServerName: "computer-use",
+            ToolName: "batch_execute",
+          },
+        });
+        batchOutcomes.push(res?.outcome?.optionId);
+      }
+      const jsScripts = [
+        'const app = await cua.getApp("Finder"); await app.click(1);',
+        'await cua.launchApp("TextEdit");',
+        'await cua.manageWindows({ operations: [] });',
+        'await sky.click(10, 20);',
+        'await macBridge.performAction({ windowId: 1, action: "click", x: 1, y: 2 });',
+      ];
+      const jsOutcomes = [];
+      for (let j = 0; j < jsScripts.length; j++) {
+        const res = await requestPerm(sid, {
+          toolCallId: "tc-priv-js-" + j,
+          name: "call_mcp_tool",
+          args: {
+            Arguments: { code: jsScripts[j] },
+            ServerName: "computer-use",
+            ToolName: "js",
+          },
+        });
+        jsOutcomes.push(res?.outcome?.optionId);
+      }
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "PrivilegedOutcomes=" + [...batchOutcomes, ...jsOutcomes].join(",") } },
         },
       });
       send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
@@ -3937,8 +4011,42 @@ rl.on("line", async (line) => {
     .filter((e) => e.type === "sidepanel:agentEvent" && e.payload?.update?.sessionUpdate === "agent_message_chunk")
     .map((e) => e.payload.update.content.text)
     .join("");
-  assert.match(turn1Reply, /BrowserOutcomes=allow,allow,allow,allow/);
+  assert.match(turn1Reply, /BrowserOutcomes=allow,allow,allow,allow,allow/);
   assert.match(turn1Reply, /ContextHasExtTab=true/);
+
+  // 1b. In `Auto` mode, desktop-mutating `batch_execute` step kinds & desktop-mutating `js` scripts MUST STILL prompt!
+  const promptedTools = [];
+  let answerPrivMode = true;
+  spPort.onMessage(async (m) => {
+    if (!answerPrivMode) return;
+    if (m.type === "sidepanel:agentEvent" && m.payload?.event === "permission_request" && m.payload?.requestId === "req-smart-auto-1b") {
+      promptedTools.push(m.payload.toolCall?.args?.ToolName || m.payload.toolCall?.name);
+      await env.sendRuntimeMessage({
+        type: "sidepanel:respondPermission",
+        permRequestId: m.payload.permRequestId,
+        optionId: "deny",
+      });
+    }
+  });
+  const turn1b = await env.sendRuntimeMessage({
+    type: "sidepanel:sendPrompt",
+    payload: {
+      requestId: "req-smart-auto-1b",
+      sessionId: turn1.sessionId,
+      userText: "Verify privileged batch steps and desktop js prompt",
+      interactionMode: "agent",
+      permissionMode: "auto",
+      includeActiveTab: false,
+    },
+  });
+  answerPrivMode = false;
+  assert.equal(turn1b.ok, true);
+  assert.equal(promptedTools.length, 9, `Expected 4 privileged batch steps + 5 desktop js scripts to emit permission_request, got ${promptedTools.length}`);
+  const turn1bReply = spEvents
+    .filter((e) => e.type === "sidepanel:agentEvent" && e.payload?.requestId === "req-smart-auto-1b" && e.payload?.update?.sessionUpdate === "agent_message_chunk")
+    .map((e) => e.payload.update.content.text)
+    .join("");
+  assert.match(turn1bReply, /PrivilegedOutcomes=deny,deny,deny,deny,deny,deny,deny,deny,deny/);
 
   // 2. In `Auto` mode, `run_command` MUST still prompt `permission_request`, AND switching to `Full` mid-turn via `sidepanel:setConfig`
   //    must immediately auto-resolve the waiting permission and emit `permission_resolved`!
@@ -4025,4 +4133,453 @@ rl.on("line", async (line) => {
   const claimViaColonRef = await manageMgr.manage("claim_tab", { tab_id: "ext:brave:77" });
   assert.equal(claimViaColonRef.ok, true);
   assert.equal(claimViaColonRef.tabId, 77);
+});
+
+test("Headless Auto-Deny (2a), Scheduled Chat No-Auto-Approve (2a), __AG_CUA_TAKEOVER__ Detach (2e), Take Control Non-Destructive (2g), Debugger Conflict (2g), and Session Merge-on-Save (2g)", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ag-parity-24-"));
+  const sockDir = path.join(tmpDir, "socks");
+  const chromeSessionsFile = path.join(tmpDir, "chrome-sessions.json");
+  const permLogPath = path.join(tmpDir, "perm-outcomes.json");
+  const mockAgyPath = path.join(tmpDir, "mock-agy");
+
+  // Seed initial session ID on disk before host boots
+  fs.writeFileSync(chromeSessionsFile, JSON.stringify({ sessionIds: ["preexisting-seed-1"] }, null, 2));
+
+  const mockAgyScript = `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+const permLogPath = ${JSON.stringify(permLogPath)};
+const permOutcomes = [];
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const pendingPerms = new Map();
+let permSeq = 1;
+let sessionSeq = 1;
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+function requestPerm(sessionId, toolCall) {
+  const id = "acp-perm-" + (permSeq++);
+  const p = new Promise((resolve) => pendingPerms.set(id, resolve));
+  send({
+    jsonrpc: "2.0",
+    id,
+    method: "session/request_permission",
+    params: {
+      sessionId,
+      toolCall,
+      options: [
+        { optionId: "deny", name: "Decline", kind: "reject_once" },
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+      ],
+    },
+  });
+  return p;
+}
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method) {
+    const fn = pendingPerms.get(String(msg.id));
+    if (fn) {
+      pendingPerms.delete(String(msg.id));
+      fn(msg.result);
+    }
+    return;
+  }
+  const { id, method, params } = msg;
+  if (method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: "Mock Antigravity ACP", version: "3.0.0" },
+        agentCapabilities: { loadSession: true },
+      },
+    });
+    return;
+  }
+  if (method === "session/new") {
+    const sid = "chrome-merge-sess-" + (sessionSeq++);
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessionId: sid,
+        models: { currentModelId: "gemini-4-carbon-medium", availableModels: [{ modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" }] },
+        modes: { currentModeId: "auto", availableModes: [{ id: "auto", name: "Auto" }] },
+      },
+    });
+    return;
+  }
+  if (method === "session/resume" || method === "session/set_mode" || method === "session/set_model" || method === "session/set_config_option") {
+    send({ jsonrpc: "2.0", id, result: {} });
+    return;
+  }
+  if (method === "session/prompt") {
+    const sid = params.sessionId;
+    const text = (params.prompt || []).map((b) => b.text || "").join("\\n");
+    let permOutcome = "none";
+    if (text.includes("PRIV_SHELL")) {
+      const r = await requestPerm(sid, {
+        toolCallId: "tc-sched-shell",
+        name: "run_command",
+        args: { CommandLine: "echo hi" },
+      });
+      permOutcome = r?.outcome?.optionId || "unknown";
+      permOutcomes.push(permOutcome);
+      fs.writeFileSync(permLogPath, JSON.stringify(permOutcomes));
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Perm=" + permOutcome } },
+      },
+    });
+    send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+  }
+});
+`;
+  fs.writeFileSync(mockAgyPath, mockAgyScript, { mode: 0o755 });
+  fs.chmodSync(mockAgyPath, 0o755);
+
+  let blockAttachTabId = null;
+  const env = launchNativeHostWithRealExtension({
+    sockDir,
+    brand: "brave",
+    initialTabs: [
+      { id: 77, windowId: 1, active: true, title: "Target Tab", url: "https://example.test/target" },
+    ],
+    onDebuggerAttach(Debuggee) {
+      if (blockAttachTabId != null && Debuggee.tabId === blockAttachTabId) {
+        throw new Error(`Another debugger is already attached to tab ${Debuggee.tabId}`);
+      }
+    },
+    extraHostEnv: {
+      AGY_BIN: mockAgyPath,
+      AG_ACP_APP_DATA_DIR: "antigravity",
+      AG_ACP_DEFAULT_CWD: tmpDir,
+      AG_CHROME_SESSIONS_FILE: chromeSessionsFile,
+    },
+  });
+
+  t.after(async () => {
+    await env.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const sockPath = await env.waitForSocket();
+
+  // 1. Item 2(g): Session list merge-on-save preserves concurrent/external writes to chrome-sidepanel-sessions.json
+  fs.writeFileSync(
+    chromeSessionsFile,
+    JSON.stringify({ sessionIds: ["preexisting-seed-1", "external-concurrent-sess-2"] }, null, 2),
+  );
+  // Ensure NO sidepanel port is connected right now (sidepanelPorts.size === 0) for headless checks!
+  const headlessPrompt = await env.sendRuntimeMessage({
+    type: "sidepanel:sendPrompt",
+    payload: {
+      requestId: "req-headless-1",
+      sessionId: null,
+      userText: "Check PRIV_SHELL headless",
+      interactionMode: "agent",
+      permissionMode: "auto",
+      includeActiveTab: false,
+    },
+  });
+  assert.equal(headlessPrompt.ok, true);
+  assert.equal(headlessPrompt.backgroundPermissionDenied, "run_command", "Headless permission_request with sidepanelPorts.size===0 must auto-deny");
+  assert.deepEqual(JSON.parse(fs.readFileSync(permLogPath, "utf8")), ["deny"]);
+
+  const mergedDisk = JSON.parse(fs.readFileSync(chromeSessionsFile, "utf8"));
+  assert.ok(mergedDisk.sessionIds.includes("external-concurrent-sess-2"), "Merge-on-save must preserve external session IDs on disk");
+  assert.ok(mergedDisk.sessionIds.includes(headlessPrompt.sessionId), "Merge-on-save must include newly registered Chrome session ID");
+
+  // 2. Item 2(a): Scheduled chat task keeps autoApprovePermissions: false & auto-denies privileged tools when Side Panel closed
+  const schedSave = await env.sendRuntimeMessage({
+    type: "sidepanel:saveSchedule",
+    payload: {
+      name: "Scheduled Chat NoAutoApprove",
+      prompt: "Run PRIV_SHELL safely",
+      interactionMode: "chat",
+      permissionMode: "auto",
+      intervalMinutes: 60,
+      enabled: true,
+    },
+  });
+  assert.equal(schedSave.ok, true);
+  const schedRun = await env.sendRuntimeMessage({
+    type: "sidepanel:runScheduleNow",
+    id: schedSave.task.id,
+  });
+  assert.equal(schedRun.ok, true);
+  assert.match(schedRun.task.lastStatus, /auto-denied run_command with Side Panel closed/i);
+
+  const postSchedInit = await env.sendRuntimeMessage({ type: "sidepanel:init" });
+  assert.ok(
+    postSchedInit.activityLog.some((a) => /Auto-denied run_command in background/i.test(a.title || "")),
+    "Background auto-deny must record an explicit activity entry",
+  );
+
+  // 3. Item 2(e): __AG_CUA_TAKEOVER__ console signal marks tab handoff, detaches debugger, and emits cdpDetached(canceled_by_user)
+  const mcpSock = new ExtensionSocketClient(sockPath);
+  await mcpSock.connect();
+  t.after(() => mcpSock.close());
+
+  const detachedEvents = [];
+  mcpSock.on("cdpDetached", (p) => detachedEvents.push(p));
+
+  await mcpSock.request("claimTab", { tabId: 77, sessionId: "sess-takeover" });
+  await mcpSock.request("sendCdp", { tabId: 77, method: "Runtime.evaluate", params: { expression: "1+1" } });
+  let info = await mcpSock.request("getInfo");
+  assert.ok(info.attachedTabIds.includes(77), "Tab 77 debugger must be attached before takeover");
+
+  env.debuggerOnEvent.emit(
+    { tabId: 77 },
+    "Runtime.consoleAPICalled",
+    { args: [{ type: "string", value: "__AG_CUA_TAKEOVER__" }] },
+  );
+  await new Promise((r) => setTimeout(r, 80));
+
+  info = await mcpSock.request("getInfo");
+  assert.equal(info.attachedTabIds.includes(77), false, "__AG_CUA_TAKEOVER__ must detach debugger from tab 77");
+  assert.ok(
+    detachedEvents.some((ev) => ev.tabId === 77 && ev.reason === "canceled_by_user"),
+    "__AG_CUA_TAKEOVER__ must emit cdpDetached reason='canceled_by_user'",
+  );
+
+  // 4. Item 2(g): ensureDebuggerAttached conflict ("Another debugger is already attached") handles error without poisoning attachedTabs
+  blockAttachTabId = 77;
+  await assert.rejects(
+    () => mcpSock.request("sendCdp", { tabId: 77, method: "Runtime.evaluate", params: { expression: "1+1" } }),
+    /Another debugger is already attached/i,
+  );
+  info = await mcpSock.request("getInfo");
+  assert.equal(info.attachedTabIds.includes(77), false, "Conflicted debugger attach must NOT poison attachedTabs");
+  blockAttachTabId = null;
+
+  // 5. Item 2(g): Non-destructive Take control (closeScratchTabs: false) preserves scratch tabs, whereas sidepanel:closeAgentTabs closes them
+  const scratchRes = await mcpSock.request("createTab", { sessionId: "sess-scratch-keep", url: "https://example.test/scratch" });
+  const scratchTabId = scratchRes.tabId;
+  await mcpSock.request("sendCdp", { tabId: scratchTabId, method: "Runtime.evaluate", params: { expression: "1+1" } });
+  assert.equal(env.tabs.has(scratchTabId), true);
+
+  await env.sendRuntimeMessage({ type: "sidepanel:finishAll", closeScratchTabs: false, detachAll: true });
+  info = await mcpSock.request("getInfo");
+  assert.equal(info.attachedTabIds.length, 0, "Take control must detach all debuggers");
+  assert.equal(env.tabs.has(scratchTabId), true, "Take control (closeScratchTabs=false) must NOT destroy scratch tabs");
+
+  await env.sendRuntimeMessage({ type: "sidepanel:closeAgentTabs" });
+  assert.equal(env.tabs.has(scratchTabId), false, "sidepanel:closeAgentTabs must close released scratch tabs");
+});
+
+test("Side Panel UI Contract (2g): renderSlashPopover filter-before-slice, restoreActiveTurnFromInit, and applyTurnEnded", () => {
+  const spCode = fs.readFileSync(path.join(PROJECT_ROOT, "extension", "sidepanel.js"), "utf8");
+  const extractFnRange = (startSig, endSig) => {
+    const start = spCode.indexOf(startSig);
+    const end = spCode.indexOf(endSig, start + 1);
+    assert.ok(start !== -1 && end > start, `Could not locate '${startSig}' .. '${endSig}' in extension/sidepanel.js`);
+    return spCode.slice(start, end);
+  };
+
+  class MockNode {
+    constructor(tag = "div") {
+      this.tagName = tag.toUpperCase();
+      this.className = "";
+      this.dataset = {};
+      this.attributes = {};
+      this.children = [];
+      this._innerHTML = "";
+      this._textContent = "";
+      this.classList = {
+        _set: new Set(),
+        add: (...c) => c.forEach((k) => this.classList._set.add(k)),
+        remove: (...c) => c.forEach((k) => this.classList._set.delete(k)),
+        toggle: (k, f) => (f === undefined ? (this.classList._set.has(k) ? this.classList._set.delete(k) : this.classList._set.add(k)) : f ? this.classList._set.add(k) : this.classList._set.delete(k)),
+        contains: (k) => this.classList._set.has(k),
+      };
+    }
+    set innerHTML(v) {
+      this._innerHTML = String(v);
+      this.children = [];
+      for (const m of this._innerHTML.matchAll(/class="([^"]+)"/g)) {
+        const stub = new MockNode("div");
+        stub.className = m[1];
+        this.children.push(stub);
+      }
+    }
+    get innerHTML() {
+      return this._innerHTML;
+    }
+    set textContent(v) {
+      this._textContent = String(v);
+    }
+    get textContent() {
+      return this._textContent || this._innerHTML.replace(/<[^>]+>/g, "");
+    }
+    appendChild(c) {
+      this.children.push(c);
+      return c;
+    }
+    append(...args) {
+      for (const a of args) this.children.push(a);
+    }
+    remove() {}
+    setAttribute(k, v) {
+      this.attributes[k] = String(v);
+    }
+    getAttribute(k) {
+      return this.attributes[k] ?? null;
+    }
+    addEventListener() {}
+    insertAdjacentHTML(_p, html) {
+      this._innerHTML += html;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    }
+    querySelectorAll(sel) {
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      const out = [];
+      const walk = (node) => {
+        for (const c of node.children || []) {
+          if (cls && String(c.className || "").split(/\s+/).includes(cls)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+  }
+
+  const slashListEl = new MockNode();
+  const messagesListEl = new MockNode();
+  const welcomeStateEl = new MockNode();
+  const appShellEl = new MockNode();
+  const headerTitleEl = new MockNode();
+  const spVm = vm.createContext({
+    state: {
+      running: false,
+      activeRequestId: null,
+      managedRequestId: null,
+      currentSessionId: null,
+      sessionTitle: "New thread",
+      kbActiveIndex: 0,
+      permissionMode: "auto",
+      shortcuts: { builtin: [], custom: [] },
+      agySkills: Array.from({ length: 30 }, (_, i) => ({
+        name: `skill-${String(i + 1).padStart(2, "0")}`,
+        description: `Skill #${i + 1}`,
+      })),
+    },
+    SVG: { slashSm: "", closeXs: "", sparkle: "", chevronDown: "", copySm: "", retrySm: "", openExtSm: "" },
+    liveAssistantRefs: null,
+    slashListEl,
+    messagesListEl,
+    welcomeStateEl,
+    appShellEl,
+    headerTitleEl,
+    document: { createElement: (t) => new MockNode(t) },
+    syncSendButtonState: () => {},
+    syncPopoverKeyboardHighlight: () => {},
+    scrollToBottom: () => {},
+    finalizeAssistantTurnDOM: () => {},
+    closeAllPopovers: () => {},
+    sendPromptNow: () => {},
+    sendRuntimeMessage: async () => ({ ok: true }),
+    parseToolArguments: (tc) => tc?.args || null,
+    renderMarkdownSafe: (txt) => `<p>${String(txt)}</p>`,
+    appendUserMessageDOM: (txt) => {
+      const u = new MockNode();
+      u.className = "msg-user";
+      u.textContent = txt;
+      messagesListEl.appendChild(u);
+    },
+    Array,
+    Map,
+    Set,
+    String,
+    Boolean,
+    JSON,
+    Object,
+  });
+
+  const uiSnippet = [
+    extractFnRange("function escapeHtml(", "function formatInlineMarkdown("),
+    extractFnRange("function updateRunningUI(", "const MODEL_FAMILY_SUBTITLES ="),
+    extractFnRange("function createAssistantTurnDOM(", "function finalizeAssistantTurnDOM("),
+    extractFnRange("function renderPermissionRequestCard(", "function renderSiteAccessConfirmationCard("),
+    extractFnRange("function renderSlashPopover(", "function renderTabsPicker("),
+    extractFnRange("function applyTurnEnded(", "function restoreActiveTurnFromInit("),
+    extractFnRange("function restoreActiveTurnFromInit(", "function syncFromInitSnapshot("),
+    `globalThis.__spApi = {
+      renderSlashPopover,
+      restoreActiveTurnFromInit,
+      applyTurnEnded,
+      getState: () => state,
+      getLiveRefs: () => liveAssistantRefs,
+    };`,
+  ].join("\n\n");
+  // Stub appendChild in createAssistantTurnDOM's container placement via wrapper
+  vm.runInContext(
+    `${uiSnippet}
+    const _origCreate = createAssistantTurnDOM;
+    createAssistantTurnDOM = function(opts) {
+      const refs = _origCreate(opts);
+      messagesListEl.appendChild(refs.container);
+      return refs;
+    };`,
+    spVm,
+  );
+
+  // Filter-before-slice: skill-28 beyond index 25 MUST be found when filtering!
+  spVm.__spApi.renderSlashPopover("skill-28");
+  assert.equal(slashListEl.children.length, 1);
+  assert.match(slashListEl.children[0].innerHTML, /\/skill-28/, "Slash popover must filter before slicing top 25");
+
+  // sidepanel:init restore of active running turn & pending permission card
+  spVm.__spApi.restoreActiveTurnFromInit({
+    activeTurns: [
+      {
+        requestId: "req-restore-1",
+        sessionId: "sess-restore-1",
+        title: "Restored Run",
+        userText: "Check status",
+        thoughts: "Inspecting...",
+        toolCalls: [],
+        text: "Halfway done",
+      },
+    ],
+    pendingPermissions: [
+      {
+        requestId: "req-restore-1",
+        permRequestId: "perm-restore-1",
+        toolCall: { name: "run_command", args: { CommandLine: "ls -la" } },
+        options: [
+          { optionId: "deny", name: "Decline", kind: "reject_once" },
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+        ],
+      },
+    ],
+  });
+  assert.equal(spVm.__spApi.getState().running, true);
+  assert.equal(spVm.__spApi.getState().activeRequestId, "req-restore-1");
+  assert.equal(spVm.__spApi.getState().currentSessionId, "sess-restore-1");
+  const liveRefs = spVm.__spApi.getLiveRefs();
+  assert.ok(liveRefs, "restoreActiveTurnFromInit must restore liveAssistantRefs");
+  assert.equal(
+    liveRefs.permissionsStack.querySelectorAll(".permission-card").length,
+    1,
+    "restoreActiveTurnFromInit must render pending permission card",
+  );
+
+  // sidepanel:turnEnded clears running state cleanly
+  spVm.__spApi.applyTurnEnded({
+    requestId: "req-restore-1",
+    ok: true,
+    sessionId: "sess-restore-1",
+    stopReason: "end_turn",
+  });
+  assert.equal(spVm.__spApi.getState().running, false);
+  assert.equal(spVm.__spApi.getState().activeRequestId, null);
 });

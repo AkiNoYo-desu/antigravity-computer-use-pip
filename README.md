@@ -24,7 +24,7 @@ Open **Antigravity** on your MacBook and paste this directly into a chat:
 
 > Clone `https://github.com/Cassius-stack/antigravity-codex-computer-control.git` into `~/antigravity-codex-computer-control`, run `chmod +x install.sh && ./install.sh`, verify all 17 MCP tools pass, and tell me which macOS permissions and unpacked browser extension step to complete.
 
-*(For AI Agents reading this repository: simply run `bash ./install.sh --no-prompt-permissions` inside the repository root. It automatically locates Node >= 22, builds or de-quarantines `bin/mac-cua-helper`, installs NativeMessagingHosts for Brave/Chrome/Edge/Arc/Vivaldi/Opera, installs the `antigravity-computer-use` plugin bundle into `~/.gemini/config/plugins/antigravity-computer-use/`, merges `"computer-use"` into `~/.gemini/config/mcp_config.json`, and verifies all 17 tools over stdio.)*
+*(For AI Agents reading this repository: simply run `bash ./install.sh --no-prompt-permissions` inside the repository root. It automatically locates Node >= 22, builds or de-quarantines `bin/mac-cua-helper`, installs NativeMessagingHosts for Brave/Chrome/Edge/Arc/Vivaldi/Opera, symlinks the `antigravity-computer-use` plugin bundle at `~/.gemini/config/plugins/antigravity-computer-use` to `plugin/` unless `--copy` is passed, merges `"computer-use"` into `~/.gemini/config/mcp_config.json`, and verifies all 17 tools over stdio.)*
 
 ---
 
@@ -46,8 +46,8 @@ Open **Antigravity** on your MacBook and paste this directly into a chat:
 2. Locates your `node` (`>= 22`) binary across `PATH`, Homebrew (`/opt/homebrew/bin`), `nvm`, `fnm`, `volta`, `asdf`, and `mise`.
 3. Rebuilds `bin/mac-cua-helper` natively if `swiftc` is installed (or uses the bundled Universal `arm64` + `x86_64` binary).
 4. Generates the local `bin/antigravity-native-host` shim and installs `com.antigravity.browser_bridge.json` into `NativeMessagingHosts` for **Brave, Google Chrome, Chrome Canary, Chromium, Microsoft Edge, Arc, Vivaldi, and Opera**.
-5. Installs/updates the **Antigravity Computer Control** plugin (`rules/AGENTS.md` + `computer-use` & `browser-control` skills) in `~/.gemini/config/plugins/antigravity-computer-use/`.
-6. Registers `"computer-use"` inside `~/.gemini/config/mcp_config.json` (preserving any other MCP servers you already have) and verifies all **17 tools** over stdio.
+5. Links the **Antigravity Computer Control** plugin (`rules/AGENTS.md` + `computer-use` & `browser-control` skills) into `~/.gemini/config/plugins/antigravity-computer-use` via symlink to `plugin/` (pass `--copy` for a standalone copy).
+6. Registers `"computer-use"` inside `~/.gemini/config/mcp_config.json` (preserving any other MCP servers you already have) and verifies all **17 tools** over stdio. (Interactive `agy` CLI permission grants live in `~/.gemini/antigravity-cli/settings.json`, falling back to `request-review`.)
 
 ---
 
@@ -65,13 +65,13 @@ No `--remote-debugging-port` flags or browser restarts required! To enable the d
 - **Docked Webpage Chat Bar (`sidepanel.html` — Authentic New Google Gemini Look + Codex in Chrome Parity)**:
   - **Chat Mode (Reader — Zero Debugger Banner)**: Automatically shares bounded active-page context, headings, and live highlighted selection (with 1-click context preview and per-site `Allow` / `Ask every time` / `Block` governance), plus `@Chrome` / multi-tab `@` mentions, local file/image drag-and-drop & clipboard paste (with binary file protection), and 1-click screenshots without attaching `chrome.debugger`.
   - **Interactive Webpage Element Picker (`Pick element`)**: Hover and click any element on the live webpage (including open Shadow DOM, Trusted-Types-safe, zero debugger banner) to attach its CSS selector, ARIA role/label, bounding box, computed styles, and sanitized HTML snippet directly into your prompt.
-  - **Agent Mode (Browser Control) & Live Activity Stream**: Lets Antigravity click, type, fill forms, upload/download files, and organize color-coded Tab Groups inside your logged-in browser with an expandable chronological Activity Stream.
+  - **Agent Mode (Browser Control) & Live Activity Stream**: Lets Antigravity click, type, fill forms, upload/download files, and organize color-coded Tab Groups inside your logged-in browser with an expandable chronological Activity Stream. Active Side Panel tabs are passed as `ext-tab-<id>` directly to the 17 MCP tools (no schema-file inspection required).
   - **Workflow Demonstration Recorder, Slash Shortcuts (`/`) & Scheduled Tasks (`⏰`)**: Record up to 120 webpage actions (with automatic password redaction) into reusable `/shortcuts`, run built-in or `agy` skills, and schedule recurring browser workflows via `chrome.alarms`.
   - **Permission Modes (`Auto` / `Ask` / `Full`), Reasoning Effort (`Low` / `Medium` / `High`), Workspace `cwd` & Live Model Picker**: Choose your model family and thinking effort from the top-left Gemini selector, configure workspace directory & custom instructions, and approve sensitive actions inline.
 - **Exact One-Way Session Sync + Two-Way Browser Control**:
   - **Start in Chrome → View in Desktop App**: Conversations started inside the **Antigravity in Chrome Side Panel** run via `agy acp --app-data-dir antigravity`, so they **automatically appear inside your Antigravity Desktop App** where you can view or continue them anytime (click **`↗`** in the Side Panel header to jump straight to `Antigravity.app`).
   - **Start in Desktop App → Control Browser Tabs**: Conversations started inside the **Antigravity Desktop App** control your live Brave/Chrome tabs seamlessly via the Native Messaging Unix socket bridge, and are intentionally **not** opened inside the Chrome Side Panel's chat list.
-- **One-Click Take Over & Detach**: Click **`[Antigravity · Take Over]`** in any active tab or **"Take Over"** in the Side Panel banner to detach `chrome.debugger` immediately.
+- **Non-Destructive Take Control & Cleanup**: Click **`[Antigravity · Take Over]`** in any active tab or **"Take control"** in the Side Panel to detach `chrome.debugger` non-destructively without closing your tabs; click **"Close agent tabs"** to close scratch tabs.
 
 ---
 
@@ -86,7 +86,7 @@ Because Antigravity spawns `computer-use` as a child process, macOS checks permi
    - Toggle **Antigravity** **ON**.
 3. **Quit (`Cmd + Q`) and reopen Antigravity once** so macOS activates both permissions and loads the `computer-use` MCP server + `antigravity-computer-use` plugin globally across all your chats!
 
-> **Tip:** Browser screenshots via CDP require **zero** Screen Recording permission, and macOS windows automatically fall back to a clean 1:1 vector Accessibility wireframe preview if Screen Recording is off.
+> **Tip:** Browser screenshots via CDP require **zero** Screen Recording permission, and off-Space or minimized macOS windows fall back to a 1:1 vector Accessibility wireframe preview (wireframe fallbacks composite the virtual cursor automatically).
 
 ---
 
@@ -102,6 +102,12 @@ Once you reopen Antigravity, open **any** chat and try one of these prompts:
   > *"Use `manage_windows` to tile Calculator and Notes side by side (`tile_left_right`)."*
 - **DevTools Console & Network Inspection:**
   > *"Inspect my active localhost tab with `browser_tab_action` (`get_console_logs` and `get_network_requests`) and diagnose any failing API requests."*
+
+### Antigravity Routing & Subagent Tips
+
+- **Why `computer-use` instead of `browser` subagent / `chrome-devtools`**: `computer-use` controls native macOS apps, Safari, live user-open Chrome/Brave/Edge tabs (`ext-tab-<id>`), and Tab Groups; the built-in `browser` subagent launches an isolated headless profile, and `chrome-devtools` targets a standalone `--remote-debugging-port` browser.
+- **Desktop / `agy` CLI lazy MCP**: Prefer `js` (`cua_repl`) or `batch_execute` to combine steps into fewer `call_mcp_tool` prompts. When reading `<appDataDir>/mcp/computer-use/`, check `instructions.md` or only the single `<tool>.json` needed.
+- **Subagents**: Subagents do not inherit `computer-use` automatically—run desktop/browser tools in the main turn or define the subagent with `EnableMCPTools: true`.
 
 ---
 
@@ -130,11 +136,12 @@ If you ever want to inspect or configure `~/.gemini/config/mcp_config.json` by h
 
 ## Key Capabilities & Architecture
 
-### 1. Non-Intrusive Background macOS Control (`native/MacCUAHelper.swift`)
+### 1. Background-First macOS Control & Display Guard (`native/MacCUAHelper.swift`)
 - Inspects any open or background macOS app's Accessibility (`AXUIElement`) hierarchy and assigns stable numeric element indices (`[1]`, `[2]`, ...).
-- Executes `AXPress`, `AXConfirm`, `AXSetAttributeValue`, `AXSelectedTextRange`, secondary actions (`ShowMenu`, `Increment`, `Decrement`, `Expand`, `Collapse`), PID-targeted `CGEventPostToPid` typing/shortcuts, and pure `[x, y]` coordinate clicks/drags **without stealing your physical mouse cursor**.
-- **Automatic Clipboard Preservation**: `paste` (`"text"`, `"md"`, `"html"`) snapshots all `NSPasteboard` items before pasting and restores your clipboard immediately afterward behind an async mutex.
-- **Unified 1:1 Window-Relative Point Coordinates**: `get_window_state` element `@(x,y WxH)` bounds, 1:1 point-scaled `ScreenCaptureKit` screenshots, and `window_action(x, y)` all share the exact same coordinate space.
+- Executes `AXPress`, `AXConfirm`, `AXSetAttributeValue`, `AXSelectedTextRange`, secondary actions (`ShowMenu`, `Increment`, `Decrement`, `Expand`, `Collapse`), and PID-targeted `CGEventPostToPid` typing/shortcuts in the background without stealing your cursor. On occluded windows or coordinate HID clicks/scrolls/drags (`activate_window: true` or coordinate fallback), occluded windows raise via `kAXRaiseAction` and `.cghidEventTap` events briefly warp & restore the physical cursor via `CGWarpMouseCursorPosition` (`scroll` is guarded by `!isScreenLocked()`).
+- **Display-Awake Assertion**: Active desktop turns hold an IOKit `PreventUserIdleDisplaySleep` assertion (~120s idle auto-release, reported as `displaySleepPrevented` in `permissions`).
+- **Rich Paste & Clipboard Preservation**: `paste` (`"text"`, `"md"`, `"html"`) snapshots all `NSPasteboard` items before pasting and restores your clipboard afterward behind an async mutex. `format: "md"` converts Markdown (`#` headings, bold, italic, code, links, lists, blockquotes) into HTML + RTF + plain text on macOS and `text/html` + `text/plain` synthetic `ClipboardEvent` in browser `contenteditable` editors.
+- **Unified 1:1 Window-Relative Point Coordinates**: `get_window_state` element `@(x,y WxH)` bounds, 1:1 point-scaled `ScreenCaptureKit` screenshots, and `window_action(x, y)` share the exact same coordinate space.
 
 ### 2. Daintier `0.72x` Pill-Free Fluid Virtual Cursor (`MacCUAHelper.swift` & `src/browser-ax.mjs`)
 - **Sleek `0.72x` Silhouette & `FogCursorStyle` Aura**: Rounded cubic-Bezier `AgentCursor` (~16.5pt tall, tip anchored at exact `(0, 0)`) at `-44°` (`#000000` → `#0D0D11` body, ~`2.0pt` `#FFFFFF` border, `13.5pt` sky-blue radial mist, daintier concentric click ripples, comet drag trails, and zero mouse-pill clutter).
@@ -142,13 +149,15 @@ If you ever want to inspect or configure `~/.gemini/config/mcp_config.json` by h
   - **Short hops (`≤ 196pt` — `Scoot`)**: Direct 2D spring `(response: 0.30s, damping: 0.85)` with directional velocity stretch and inertia tilt.
   - **Long flights (`> 196pt` — `Bezier`)**: Evaluates 20 cubic-Bezier arc candidates against screen/viewport margins, selects the lowest-curvature natural arc, rotates dynamically along the curve tangent, and settles back to `-44°` on arrival.
 
-### 3. Extension-First Browser Parity (`extension/`, `bin/antigravity-native-host.mjs`, `src/cdp-client.mjs`)
+### 3. Extension-First Browser Parity (`extension/`, `bin/antigravity-native-host.mjs`, `src/cdp-client.mjs`, `src/cua-repl.mjs`)
 - **Multiplexed Native Messaging Bridge**: `bin/antigravity-native-host.mjs` bridges Chrome's 4-byte uint32 LE stdio framing (`max 32 MiB`) to `/tmp/antigravity-browser-bridge/bridge-<pid>.sock` (`0700` dir, `0600` socket), letting multiple concurrent Antigravity MCP processes share live browser access cleanly.
-- **Tab Groups & Ownership**: `createTab` groups agent tabs automatically; `claimTab` claims personal tabs in-place; `markTab` (`deliverable` | `handoff` | `scratch`) & `finalizeSession` close scratch tabs and detach debuggers when finished.
+- **Tab Groups & Ownership**: `createTab` groups agent tabs automatically; `claimTab` claims personal tabs in-place without moving them; `markTab` (`deliverable` | `handoff` | `scratch`) & `finalizeSession` close scratch tabs and detach debuggers when finished.
+- **Deep Shadow DOM, Nested Iframes, Playwright-Parity Locators & `cua_repl`**:
+  - Recursive same-origin iframe + open `shadowRoot` DOM/AX traversal; `cua_repl` (`js`) emits **`[cua_repl API quickstart]`** on the first `cua.getState()`/`getApp()`/`getTab()`/`getBrowser()` call and exposes Playwright-parity locators (`getByRole`, `getByText`, `getByLabel`, `getByPlaceholder`, `getByTestId`, `first`, `last`, `nth`, `filter({ hasText })`, `selectOption`, `check`, `uncheck`, `domSnapshot`), plus `nodeRepl.cwd()`, `nodeRepl.withSuspendedTimeout(fn)`, and `cua.turnEnded()`.
 - **Two-Tier `upload_files`, Downloads, Non-Blocking Dialogs, Iframes & Ring Buffers**:
-  - Direct `<input type="file">`, button-triggered `Page.fileChooserOpened` interception, AND automatic chunked base64 `DataTransfer` + `File` fallback for custom dropzones or restricted file URLs.
+  - Direct `<input type="file">`, button-triggered `Page.fileChooserOpened` interception, AND automatic chunked base64 `DataTransfer` + `File` fallback for custom dropzones or restricted file URLs (`checkUploadPathSafety` blocks `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gcloud`, `~/.gemini/config`, `/etc`, `/private/etc`, and browser `Login Data`/`Cookies`/`Safe Storage`).
   - `wait_for_download` / `list_downloads` (`chrome.downloads` + CDP `Browser.setDownloadBehavior`), non-blocking `alert`/`confirm`/`prompt`/`beforeunload` handling, same-origin iframe coordinate offset accumulation + cross-origin OOPIF `tab.frameLocator(selector)`, 500-entry console & network ring buffers, cookies, and Web Storage.
-- **Safety Policy & CAPTCHA Handoff (`src/safety-policy.mjs`)**: Blocks sensitive browser settings/local credentials and detects `Turnstile`, `reCAPTCHA`, and `hCaptcha` challenges (`[HANDOFF REQUIRED: ...]`).
+- **Safety Policy & Active CAPTCHA Handoff (`src/safety-policy.mjs`)**: Blocks unsafe URLs (`javascript:`, `view-source:file:`, `blob:file:`, `chrome://extensions|settings`, `brave://extensions|settings`, `169.254.169.254`, `fd00:ec2::254`, `metadata.google.internal`; `localhost`/`127.0.0.1` remain allowed) and actively blocks click/type/fill/press_key calls on `Turnstile`, `reCAPTCHA`, and `hCaptcha` challenges (`[HANDOFF REQUIRED: ...]`).
 
 ---
 
@@ -161,18 +170,18 @@ If you ever want to inspect or configure `~/.gemini/config/mcp_config.json` by h
 | `launch_app` | Launch one (`app`) or multiple (`apps`) macOS apps in background or foreground |
 | `list_windows` | List open macOS windows with IDs, bounds, titles, and minimized/on-screen status |
 | `manage_windows` | Multi-window tiling/layout presets & batch move/resize/minimize/raise/activate/close |
-| `get_window_state` | Indexed AX tree (`[1]`, `[2]`, ...) + smart diffing + optional 1:1 window screenshot (`include_cursor` supported) |
-| `window_action` | Action on any macOS window (`click`, `hover`, `move`, `set_value`, `type_text`, `press_key`, `paste`, `scroll`, `drag`, `select_text`, `perform_secondary_action`) |
+| `get_window_state` | Indexed AX tree (`[1]`, `[2]`, ...) + smart diffing + optional 1:1 window screenshot (`include_cursor` supported; wireframe fallbacks composite cursor) |
+| `window_action` | Action on a macOS window (`click`, `hover`, `move`, `set_value`, `type_text`, `press_key`, `paste` incl. rich `md`, `scroll`, `drag`, `select_text`, `perform_secondary_action`) |
 | `browser_list` | List controllable/running browsers (Extension-First, raw CDP, `iab`, Safari/AppleEvents) and open tabs |
 | `browser_open_tab` | Open one (`url`) or multiple (`urls`) tabs concurrently (with `group_title` / `group_color` Tab Groups) and return indexed AX state |
-| `browser_tab_state` | Indexed DOM/AX tree + smart diffing + optional live CDP JPEG screenshot (`include_cursor` supported) |
-| `browser_tab_action` | Browser tab action (`click`, `hover`, `move`, `set_value`, `type_text`, `press_key`, `paste`, `scroll`, `drag`, `select_text`, `perform_secondary_action`, `goto`, `back`, `forward`, `reload`, `close`, `evaluate`, `upload_files`, `wait_for_download`, `list_downloads`, `get_dialog`, `handle_dialog`, `get_console_logs`, `get_network_requests`, `get_network_body`, `get_cookies`, `set_cookies`, `clear_cookies`, `get_storage`, `set_storage`, `wait_for`) |
+| `browser_tab_state` | Indexed DOM/AX tree (traversing same-origin iframes & open `shadowRoot`) + smart diffing + optional live CDP JPEG screenshot |
+| `browser_tab_action` | Browser tab action (`click`, `hover`, `move`, `set_value`, `type_text`, `press_key`, `paste` incl. `md`, `scroll`, `drag`, `select_text`, `perform_secondary_action`, `goto`, `back`, `forward`, `reload`, `close`, `evaluate`, `upload_files`, `wait_for_download`, `list_downloads`, `get_dialog`, `handle_dialog`, `get_console_logs`, `get_network_requests`, `get_network_body`, `get_cookies`, `set_cookies`, `clear_cookies`, `get_storage`, `set_storage`, `wait_for`) on `'ext-tab-<id>'`, `'tab-1'`, or `'safari:w1:t1'` |
 | `browser_manage` | Session & browser management (`status`, `list_tab_groups`, `create_tab_group`, `group_tabs`, `update_tab_group`, `name_session`, `ungroup_tabs`, `claim_tab`, `mark_tab`, `finalize_session`, `search_history`, `list_bookmarks`, `create_bookmark`) |
 | `cursor_control` | Move, hover, highlight, inspect, hide, clear, or configure macOS & browser virtual cursors (`get_state`, `move`, `hover`, `highlight`, `hide`, `clear_all`, `configure`) |
 | `batch_execute` | Run heterogeneous macOS window, layout, cursor, and browser operations concurrently in a single call |
-| `js` | Persistent Codex-compatible `cua_repl` JavaScript VM (`cua`, `sky`, `agent`, `nodeRepl`) |
+| `js` | Persistent Codex-parity `cua_repl` JavaScript VM (`cua`, `sky`, `agent.browsers`, `nodeRepl`, inline quickstart & Playwright-parity locators) |
 | `js_reset` | Reset the persistent `js` VM context and diff baselines |
-| `permissions` | Check or trigger macOS Accessibility & Screen Recording permission prompts |
+| `permissions` | Check or request macOS Accessibility & Screen Recording permissions (plus `displaySleepPrevented` status) |
 
 ---
 

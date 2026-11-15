@@ -20,16 +20,20 @@ const CHROME_SESSIONS_FILE =
 
 const DEFAULT_CHROME_SYSTEM_PROMPT = `You are Antigravity in Chrome, running inside the user's docked browser Side Panel alongside their live tabs.
 - When the prompt specifies [Interaction Mode: Chat / Read-Only], answer directly using the provided live page/tab context and screenshots without mutating browser tabs or clicking page elements unless explicitly asked to switch to Agent Mode.
-- When the prompt specifies [Interaction Mode: Agent / Browser Control], invoke the "computer-use" MCP server directly via call_mcp_tool(ServerName: "computer-use", ToolName: "<tool>", Arguments: { ... }) using the exact Browser Tab ID provided in context (e.g. "ext-tab-<id>" or "<id>") — no need to read JSON schema files or call browser_list first when tab_id is already given:
-  • browser_tab_state: { tab_id: string, include_screenshot?: boolean, disable_diff?: boolean } -> returns indexed interactive elements [1], [2], ...
-  • browser_tab_action: { tab_id: string, action: "click"|"hover"|"set_value"|"type_text"|"press_key"|"paste"|"scroll"|"drag"|"goto"|"back"|"forward"|"reload"|"evaluate"|"wait_for", element_index?: number, selector?: string, x?: number, y?: number, value?: string, text?: string, key?: string, direction?: "up"|"down"|"left"|"right", pages?: number, url?: string, expression?: string, include_screenshot?: boolean }
+- When the prompt specifies [Interaction Mode: Agent / Browser Control], ALWAYS prefer the "computer-use" MCP server (17 tools: get_state, list_apps, launch_app, list_windows, manage_windows, get_window_state, window_action, browser_list, browser_open_tab, browser_tab_state, browser_tab_action, browser_manage, cursor_control, batch_execute, js, js_reset, permissions) over chrome-devtools MCP or the built-in browser subagent for any live user Chrome/Brave/Edge/Arc/Vivaldi/Opera/Safari tab or macOS app window.
+- Invoke "computer-use" directly via call_mcp_tool(ServerName: "computer-use", ToolName: "<tool>", Arguments: { ... }) using the exact Browser Tab ID from context (e.g. "ext-tab-<id>") without reading JSON schema files or calling browser_list first when tab_id is already provided:
+  • browser_tab_state: { tab_id: string, include_screenshot?: boolean, disable_diff?: boolean } -> indexed elements [1], [2], ... (use browser_tab_action with action: "get_console_logs" | "get_network_requests" for logs/requests)
+  • browser_tab_action: { tab_id: string, action: "click"|"hover"|"set_value"|"type_text"|"press_key"|"paste"|"scroll"|"drag"|"goto"|"back"|"forward"|"reload"|"evaluate"|"wait_for"|"get_console_logs"|"get_network_requests", element_index?: number, selector?: string, x?: number, y?: number, value?: string, text?: string, key?: string, direction?: "up"|"down"|"left"|"right", pages?: number, url?: string, expression?: string, include_screenshot?: boolean }
   • browser_open_tab: { url?: string, urls?: string[], active?: boolean, group_title?: string, group_color?: "cyan"|"blue"|"purple"|"green"|"yellow"|"orange"|"pink"|"red"|"grey" }
-  • browser_manage: { action: "status"|"claim_tab"|"mark_tab"|"finalize_session"|"group_tabs"|"name_session", tab_id?: string, status?: "deliverable"|"handoff"|"scratch", name?: string }
-  • browser_list: {} (use only when discovering unattached tabs not already listed in context)
-- Prefer acting on the provided tab_id in-place (auto-claimed) or opening new research tabs inside a clean color-coded Tab Group, and call browser_manage({ action: "finalize_session" }) when done with multi-tab research.
-- Never attempt to solve or bypass CAPTCHAs or login/2FA walls; if encountered, mark the tab for handoff and ask the user.`;
+  • browser_manage: { action: "status"|"claim_tab"|"mark_tab"|"finalize_session"|"group_tabs"|"name_session", tab_id?: string, tab_ids?: string[], status?: "deliverable"|"handoff"|"scratch", title?: string, color?: string, name?: string }
+  • js / js_reset / batch_execute: chain multiple browser steps in one turn using js (cua_repl: await cua.getTab("ext-tab-<id>")) or batch_execute
+  • browser_list: {} (only when discovering unattached tabs not listed in context)
+- Prefer acting on the provided ext-tab-<id> in-place (auto-claimed) or opening new research tabs inside a color-coded Tab Group, and call browser_manage({ action: "finalize_session" }) when done with multi-tab research.
+- Never attempt to solve or bypass CAPTCHAs or login/2FA walls; if encountered, call browser_manage({ action: "mark_tab", tab_id, status: "handoff" }) and ask the user.`;
 
 const FALLBACK_MODELS = [
+  { modelId: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (Extra High)" },
+  { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
   { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
   { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
   { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
@@ -39,6 +43,7 @@ const FALLBACK_MODELS = [
   { modelId: "gemini-3.8-flash-medium", name: "Gemini 3.8 Flash (Medium)" },
   { modelId: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash (High)" },
   { modelId: "gemini-3.8-flash-low", name: "Gemini 3.8 Flash (Low)" },
+  { modelId: "gemini-pro-orchestrator", name: "Gemini Pro Orchestrator" },
   { modelId: "claude-sonnet-4-6-thinking", name: "Claude Sonnet 4.6 (Thinking)" },
   { modelId: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
   { modelId: "claude-opus-4-6-thinking", name: "Claude Opus 4.6 (Thinking)" },
@@ -183,6 +188,8 @@ function detectDesktopAppPath() {
   const candidates = [
     "/Applications/Antigravity.app",
     path.join(HOME_DIR, "Applications", "Antigravity.app"),
+    "/Applications/Antigravity IDE.app",
+    path.join(HOME_DIR, "Applications", "Antigravity IDE.app"),
   ];
   for (const p of candidates) {
     if (fs.existsSync(p)) return p;
@@ -205,13 +212,16 @@ function loadChromeSessionRegistry() {
   return ids;
 }
 
+const MAX_CHROME_SESSION_IDS = 250;
+
 function saveChromeSessionRegistry(idsSet) {
   try {
     fs.mkdirSync(path.dirname(CHROME_SESSIONS_FILE), { recursive: true, mode: 0o700 });
+    const pruned = Array.from(idsSet).slice(-MAX_CHROME_SESSION_IDS);
     const tmp = `${CHROME_SESSIONS_FILE}.tmp.${process.pid}`;
     fs.writeFileSync(
       tmp,
-      JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), sessionIds: Array.from(idsSet) }, null, 2) +
+      JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), sessionIds: pruned }, null, 2) +
         "\n",
       { encoding: "utf8", mode: 0o600 },
     );
@@ -341,7 +351,31 @@ const AUTO_SAFE_COMPUTER_USE_TOOLS = new Set([
   "list_windows",
   "get_window_state",
   "permissions",
+  "js_reset",
 ]);
+
+const AUTO_SAFE_BATCH_STEP_KINDS = new Set([
+  "browser_open_tab",
+  "browser_tab_state",
+  "browser_tab_action",
+  "browser_manage",
+  "get_window_state",
+]);
+
+const DESKTOP_MUTATOR_JS_RE = /\b(?:getApp|launchApp|manageWindows|windowAction|cursorControl|sky|macBridge)\b/;
+
+function isSafeBatchExecuteArgs(argsObj) {
+  const steps = Array.isArray(argsObj?.steps) ? argsObj.steps : [];
+  return (
+    steps.length > 0 &&
+    steps.every((s) => s && typeof s === "object" && AUTO_SAFE_BATCH_STEP_KINDS.has(String(s.kind || "").trim().toLowerCase()))
+  );
+}
+
+function isSafeBrowserJsArgs(argsObj) {
+  const code = typeof argsObj?.code === "string" ? argsObj.code : "";
+  return Boolean(code.trim()) && !DESKTOP_MUTATOR_JS_RE.test(code);
+}
 
 function parseMaybeJsonObject(val) {
   if (!val) return null;
@@ -405,10 +439,12 @@ function shouldAutoApprovePermission({ permissionMode, autoApprovePermissions = 
     if (AUTO_SAFE_COMPUTER_USE_TOOLS.has(mcpToolName)) {
       return true;
     }
+    const innerArgs = parseMaybeJsonObject(rawArgs?.Arguments ?? rawArgs?.arguments) || {};
     if (mcpToolName === "batch_execute") {
-      const innerArgs = parseMaybeJsonObject(rawArgs?.Arguments ?? rawArgs?.arguments) || {};
-      const steps = Array.isArray(innerArgs.steps) ? innerArgs.steps : [];
-      return steps.length > 0 && steps.every((s) => s && typeof s === "object" && s.kind !== "mac_action");
+      return isSafeBatchExecuteArgs(innerArgs);
+    }
+    if (mcpToolName === "js") {
+      return isSafeBrowserJsArgs(innerArgs);
     }
     return false;
   }
@@ -420,8 +456,10 @@ function shouldAutoApprovePermission({ permissionMode, autoApprovePermissions = 
       return true;
     }
     if (directTool === "batch_execute") {
-      const steps = Array.isArray(rawArgs?.steps) ? rawArgs.steps : [];
-      return steps.length > 0 && steps.every((s) => s && typeof s === "object" && s.kind !== "mac_action");
+      return isSafeBatchExecuteArgs(rawArgs);
+    }
+    if (directTool === "js") {
+      return isSafeBrowserJsArgs(rawArgs);
     }
   }
 
@@ -465,6 +503,12 @@ class AcpSidePanelBridge {
 
   assertChromeSessionAllowed(sessionId) {
     const sid = String(sessionId || "").trim();
+    if (sid && !this.chromeSessionIds.has(sid)) {
+      // Re-read registry in case another browser instance (e.g. Chrome alongside Brave) created it.
+      for (const diskId of loadChromeSessionRegistry()) {
+        this.chromeSessionIds.add(diskId);
+      }
+    }
     if (!sid || !this.chromeSessionIds.has(sid)) {
       const err = new Error(
         "Conversations created in the Antigravity Desktop App cannot be opened in Antigravity in Chrome. Start a chat in this Side Panel to view it in both Chrome and the Desktop App.",
@@ -478,10 +522,31 @@ class AcpSidePanelBridge {
   registerChromeSession(sessionId) {
     const sid = String(sessionId || "").trim();
     if (!sid) return;
-    if (!this.chromeSessionIds.has(sid)) {
-      this.chromeSessionIds.add(sid);
-      saveChromeSessionRegistry(this.chromeSessionIds);
+    // Merge from disk before writing so concurrent Chrome/Brave hosts do not clobber each other.
+    const merged = loadChromeSessionRegistry();
+    for (const knownId of this.chromeSessionIds) {
+      merged.add(knownId);
     }
+    const hadOnDisk = merged.has(sid);
+    merged.add(sid);
+    this.chromeSessionIds.add(sid);
+    if (!hadOnDisk) {
+      saveChromeSessionRegistry(merged);
+    }
+  }
+
+  async deleteSession({ sessionId } = {}) {
+    const sid = String(sessionId || "").trim();
+    if (!sid) return { ok: true, removed: false };
+    const merged = loadChromeSessionRegistry();
+    merged.delete(sid);
+    this.chromeSessionIds.delete(sid);
+    saveChromeSessionRegistry(merged);
+    if (this.loadedSessions.has(sid)) {
+      await this.sendAcpRpc("session/close", { sessionId: sid }, 5_000).catch(() => {});
+      this.loadedSessions.delete(sid);
+    }
+    return { ok: true, removed: true, sessionId: sid };
   }
 
   updateSessionCatalog(resultObj) {
@@ -812,22 +877,26 @@ class AcpSidePanelBridge {
     return isDir(DEFAULT_ACP_CWD) ? DEFAULT_ACP_CWD : HOME_DIR;
   }
 
+  buildSystemPromptMeta(systemPromptAppend) {
+    const appendText = [DEFAULT_CHROME_SYSTEM_PROMPT, systemPromptAppend].filter(Boolean).join("\n\n");
+    return {
+      antigravity: {
+        systemPrompt: {
+          append: appendText,
+        },
+      },
+    };
+  }
+
   async createSession({ cwd, systemPromptAppend, modeId, modelId, thoughtLevel } = {}) {
     await this.ensureInitialized();
     const targetCwd = this.resolveTargetCwd(cwd);
-    const appendText = [DEFAULT_CHROME_SYSTEM_PROMPT, systemPromptAppend].filter(Boolean).join("\n\n");
     const res = await this.sendAcpRpc(
       "session/new",
       {
         cwd: targetCwd,
         mcpServers: [],
-        _meta: {
-          antigravity: {
-            systemPrompt: {
-              append: appendText,
-            },
-          },
-        },
+        _meta: this.buildSystemPromptMeta(systemPromptAppend),
       },
       20_000,
     );
@@ -872,7 +941,7 @@ class AcpSidePanelBridge {
     };
   }
 
-  async loadSession({ sessionId, cwd } = {}) {
+  async loadSession({ sessionId, cwd, systemPromptAppend } = {}) {
     const sid = this.assertChromeSessionAllowed(sessionId);
     await this.ensureInitialized();
     const targetCwd = this.resolveTargetCwd(cwd);
@@ -899,6 +968,7 @@ class AcpSidePanelBridge {
           sessionId: sid,
           cwd: targetCwd,
           mcpServers: [],
+          _meta: this.buildSystemPromptMeta(systemPromptAppend),
         },
         20_000,
       );
@@ -975,7 +1045,7 @@ class AcpSidePanelBridge {
     };
   }
 
-  async ensureSessionResumed(sessionId, cwd) {
+  async ensureSessionResumed(sessionId, cwd, systemPromptAppend = null) {
     const sid = this.assertChromeSessionAllowed(sessionId);
     await this.ensureInitialized();
     if (this.loadedSessions.has(sid)) return sid;
@@ -985,6 +1055,7 @@ class AcpSidePanelBridge {
       {
         sessionId: sid,
         cwd: targetCwd,
+        _meta: this.buildSystemPromptMeta(systemPromptAppend),
       },
       15_000,
     );
@@ -1072,7 +1143,7 @@ class AcpSidePanelBridge {
         currentModeId: created.currentModeId,
       });
     } else {
-      await this.ensureSessionResumed(sid, cwd);
+      await this.ensureSessionResumed(sid, cwd, systemPromptAppend);
       if (modeId) {
         await this.sendAcpRpc("session/set_mode", { sessionId: sid, modeId }, 10_000).catch(() => {});
         this.currentModeId = modeId;
@@ -1322,13 +1393,27 @@ class AcpSidePanelBridge {
     return { ok: true, sessionId: sid, resolvedPermissions };
   }
 
-  async openInDesktopApp({ sessionId } = {}) {
+  async openInDesktopApp({ sessionId, title, cwd } = {}) {
     if (sessionId) {
       this.assertChromeSessionAllowed(sessionId);
     }
     const appPath = detectDesktopAppPath();
+    const resolvedCwd = this.resolveTargetCwd(cwd);
+    const sessionTitle = String(title || this.sessionPromptContext.get(sessionId || "")?.title || "").trim() || null;
+    const workspaceName = path.basename(resolvedCwd) || "scratch";
+    const appName = appPath ? path.basename(appPath) : "Antigravity.app";
+    const cliProjectHint = `Open "CLI Project" (${workspaceName})${sessionTitle ? ` → "${sessionTitle}"` : ""} in ${appName} to view or continue this thread.`;
+
     if (process.env.AG_MOCK_OPEN_DESKTOP === "1") {
-      return { ok: true, launched: true, mock: true, sessionId: sessionId || null };
+      return {
+        ok: true,
+        launched: true,
+        mock: true,
+        sessionId: sessionId || null,
+        title: sessionTitle,
+        workspaceName,
+        cliProjectHint,
+      };
     }
     if (!appPath) {
       throw new Error("Antigravity.app was not found in /Applications.");
@@ -1348,7 +1433,11 @@ class AcpSidePanelBridge {
       ok: true,
       launched: true,
       appPath,
+      appName,
       sessionId: sessionId || null,
+      title: sessionTitle,
+      workspaceName,
+      cliProjectHint,
     };
   }
 
@@ -1382,6 +1471,7 @@ const extensionAgentRpcHandlers = {
   "agent.respondPermission": (params) => acpBridge.respondPermission(params),
   "agent.setConfig": (params) => acpBridge.setConfig(params),
   "agent.openInDesktopApp": (params) => acpBridge.openInDesktopApp(params),
+  "agent.deleteSession": (params) => acpBridge.deleteSession(params),
 };
 
 const server = net.createServer((sock) => {

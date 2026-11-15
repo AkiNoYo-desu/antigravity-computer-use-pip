@@ -106,6 +106,9 @@ let desktopBridgeInfo = {
 const chromeSessions = new Map();
 // requestId -> { sessionId, userText, interactionMode, permissionMode, modelId, originUrl, originTitle, scheduledTaskName, assistantMsg }
 const activeTurnByRequest = new Map();
+// permRequestId -> { event, requestId, permRequestId, sessionId, toolCall, options, ts }
+const pendingPermissionRequests = new Map();
+let lastFocusedWindowId = null;
 let localStateLoaded = false;
 let persistChromeSessionsTimer = null;
 
@@ -123,10 +126,14 @@ const pendingTargetMessages = new Map();
 // Session & tab ownership tracking:
 // tabOwnership: Map<tabId, { sessionId, role: "scratch" | "claimed" | "deliverable" | "handoff", createdByAgent: boolean }>
 const tabOwnership = new Map();
+// Scratch tabs kept open after non-destructive "Take control" so "Close agent tabs" can clean them explicitly.
+const releasedScratchTabIds = new Set();
 // sessionMeta: Map<sessionId, { title: string, color: string, groupsByWindow: Map<windowId, groupId> }>
 const sessionMeta = new Map();
 
-// Expression cache for large repetitive Runtime.evaluate / callFunctionOn scripts
+// Expression cache for large repetitive Runtime.evaluate / callFunctionOn scripts (64-entry LRU, <=64 KiB)
+const EXPRESSION_CACHE_MAX_ENTRIES = 64;
+const EXPRESSION_CACHE_MAX_CHARS = 65_536;
 const expressionCache = new Map();
 
 // Codex in Chrome parity: per-host Site Access Governance ("allow" | "ask" | "block")
@@ -854,8 +861,7 @@ async function ensureDebuggerAttached(tabId) {
     } catch (err) {
       const msg = err?.message || String(err);
       if (/Another debugger is already attached|already attached/i.test(msg)) {
-        attachedTabs.add(tid);
-        return { attached: true, alreadyAttached: true };
+        return { attached: false, alreadyAttachedElsewhere: true, error: msg };
       }
       throw err;
     } finally {
@@ -902,6 +908,8 @@ async function sendCdpCommand({ tabId, targetId, sessionId, method, params = {},
       err.code = -32004;
       throw err;
     }
+    expressionCache.delete(expressionCacheKey);
+    expressionCache.set(expressionCacheKey, cachedExpr);
     if (method === "Runtime.evaluate") {
       finalParams.expression = cachedExpr;
     } else if (method === "Runtime.callFunctionOn") {
@@ -1002,7 +1010,10 @@ async function sendCdpCommand({ tabId, targetId, sessionId, method, params = {},
   } catch (err) {
     if (err?.code === -32021) throw err;
   }
-  await ensureDebuggerAttached(tid);
+  const attachRes = await ensureDebuggerAttached(tid);
+  if (attachRes && attachRes.attached === false) {
+    throw new Error(attachRes.error || `Another debugger is already attached to tab ${tid}`);
+  }
   const cdpResult = await chrome.debugger.sendCommand({ tabId: tid }, method, finalParams);
   recordThrottledCdpActivity(tid, method, finalParams);
   return cdpResult;
@@ -1054,10 +1065,24 @@ function recordThrottledCdpActivity(tabId, method, params = {}) {
   }
 }
 
+async function resolveLastFocusedWindowId() {
+  if (typeof chrome.windows?.getLastFocused === "function") {
+    try {
+      const win = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
+      if (typeof win?.id === "number" && win.id > 0) {
+        lastFocusedWindowId = win.id;
+        return win.id;
+      }
+    } catch {}
+  }
+  return lastFocusedWindowId;
+}
+
 async function buildAllTabsSnapshot() {
-  const [tabs, groups] = await Promise.all([
+  const [tabs, groups, focusedWinId] = await Promise.all([
     chrome.tabs.query({}),
     chrome.tabGroups?.query ? chrome.tabGroups.query({}) : Promise.resolve([]),
+    resolveLastFocusedWindowId(),
   ]);
   const groupMap = new Map();
   for (const g of groups) {
@@ -1077,6 +1102,7 @@ async function buildAllTabsSnapshot() {
     return {
       tabId: t.id,
       windowId: t.windowId,
+      focusedWindow: Boolean(focusedWinId && t.windowId === focusedWinId),
       index: t.index,
       active: Boolean(t.active),
       pinned: Boolean(t.pinned),
@@ -1306,11 +1332,69 @@ function formatPickedElementSection(el, idx = 1) {
   return lines.join("\n");
 }
 
+function pickDenyPermissionOptionId(options) {
+  const opts = Array.isArray(options) ? options : [];
+  const denyOpt = opts.find((o) => /reject|deny|decline|cancel/i.test(o?.kind || o?.optionId || o?.name || ""));
+  return denyOpt?.optionId || "deny";
+}
+
+function describeToolCallForActivity(toolCall) {
+  if (!toolCall || typeof toolCall !== "object") return "tool action";
+  const rawName = String(toolCall.name || toolCall.title || "tool action").trim();
+  if (rawName === "call_mcp_tool") {
+    const rawArgs = toolCall.args || toolCall.rawInput || toolCall.input || toolCall.arguments || {};
+    const inner = rawArgs?.ToolName || rawArgs?.toolName || rawArgs?.tool_name;
+    if (inner) return `${inner} (${rawName})`;
+  }
+  return rawName;
+}
+
 function handleAgentStreamEvent(params = {}) {
   const { event, requestId, sessionId, update } = params;
   const turn = requestId ? activeTurnByRequest.get(requestId) : null;
 
-  if (event === "session_created" && sessionId) {
+  if (event === "permission_request") {
+    const permId = params.permRequestId ? String(params.permRequestId) : "";
+    if (sidepanelPorts.size === 0) {
+      const denyOptionId = pickDenyPermissionOptionId(params.options);
+      const toolDesc = describeToolCallForActivity(params.toolCall);
+      if (turn) {
+        turn.backgroundPermissionDenied = toolDesc;
+      }
+      recordBrowserActivity({
+        kind: "permission",
+        title: `Auto-denied ${toolDesc} in background`,
+        detail: "Open Side Panel to approve privileged tools",
+        source: "sidepanel",
+      });
+      if (permId) {
+        callNativeAgentRpc(
+          "agent.respondPermission",
+          {
+            permRequestId: permId,
+            optionId: denyOptionId,
+          },
+          8_000,
+        ).catch(() => {});
+      }
+      return;
+    }
+    if (permId) {
+      pendingPermissionRequests.set(permId, {
+        event: "permission_request",
+        requestId: requestId || null,
+        permRequestId: permId,
+        sessionId: sessionId || turn?.sessionId || null,
+        toolCall: params.toolCall || null,
+        options: Array.isArray(params.options) ? params.options : [],
+        ts: Date.now(),
+      });
+    }
+  } else if (event === "permission_resolved") {
+    if (params.permRequestId) {
+      pendingPermissionRequests.delete(String(params.permRequestId));
+    }
+  } else if (event === "session_created" && sessionId) {
     if (turn) {
       turn.sessionId = sessionId;
       const now = Date.now();
@@ -1683,6 +1767,8 @@ async function runSidePanelPrompt({
   const effectiveAutoApprove =
     normPerm === "full" ? true : normPerm === "ask" || normPerm === "default" ? false : Boolean(autoApprovePermissions);
 
+  let turnError = null;
+  let finalResult = null;
   try {
     const res = await callNativeAgentRpc("agent.prompt", {
       requestId,
@@ -1707,16 +1793,36 @@ async function runSidePanelPrompt({
       type: "sidepanel:sessionsUpdated",
       sessions: getChromeSessionsSummaryList(),
     });
-    return {
+    finalResult = {
       ok: true,
       requestId,
       sessionId: finalSessionId,
       title: res?.title || chromeSessions.get(finalSessionId)?.title || initialTitle,
       stopReason: res?.stopReason || "end_turn",
       usage: res?.usage || null,
+      backgroundPermissionDenied: activeTurnByRequest.get(requestId)?.backgroundPermissionDenied || null,
     };
+    return finalResult;
+  } catch (err) {
+    turnError = err?.message || String(err);
+    throw err;
   } finally {
+    const activeTurn = activeTurnByRequest.get(requestId);
+    const endedSid = finalResult?.sessionId || activeTurn?.sessionId || sessionId || null;
+    for (const [permId, perm] of Array.from(pendingPermissionRequests.entries())) {
+      if (perm.requestId === requestId || (endedSid && perm.sessionId === endedSid)) {
+        pendingPermissionRequests.delete(permId);
+      }
+    }
     activeTurnByRequest.delete(requestId);
+    broadcastToSidePanels({
+      type: "sidepanel:turnEnded",
+      requestId,
+      sessionId: endedSid,
+      title: finalResult?.title || null,
+      stopReason: finalResult?.stopReason || (turnError ? "error" : "end_turn"),
+      error: turnError,
+    });
   }
 }
 
@@ -2538,8 +2644,8 @@ async function executeScheduledTask(taskId) {
     const res = await runSidePanelPrompt({
       userText: task.prompt,
       interactionMode: task.interactionMode || "chat",
-      permissionMode: "auto",
-      autoApprovePermissions: task.interactionMode !== "agent",
+      permissionMode: task.permissionMode || "auto",
+      autoApprovePermissions: false,
       includeActiveTab: Boolean(targetTabId),
       activeTabId: targetTabId,
       scheduledTaskName: task.name,
@@ -2550,7 +2656,9 @@ async function executeScheduledTask(taskId) {
       throw gateErr;
     }
     task.lastSessionId = res.sessionId || null;
-    task.lastStatus = "completed";
+    task.lastStatus = res.backgroundPermissionDenied
+      ? `completed (auto-denied ${res.backgroundPermissionDenied} with Side Panel closed)`
+      : "completed";
     if (createdScratchTabId && task.interactionMode === "chat") {
       await rpcHandlers.closeTab({ tabId: createdScratchTabId }).catch(() => {});
     }
@@ -2951,6 +3059,7 @@ const rpcHandlers = {
 
   async finalizeSession({ sessionId, closeScratchTabs = true, detachAll = false } = {}) {
     const matchAll = !sessionId || sessionId === "*" || detachAll;
+    const shouldCloseScratch = closeScratchTabs !== false;
     const closedTabIds = [];
     const keptTabIds = [];
     const detachedTabIds = [];
@@ -2961,17 +3070,35 @@ const rpcHandlers = {
         await detachDebuggerSafe(tid);
         detachedTabIds.push(tid);
       }
-      if (closeScratchTabs !== false && own.createdByAgent && own.role === "scratch") {
+      if (shouldCloseScratch && own.createdByAgent && own.role === "scratch") {
         try {
           await chrome.tabs.remove(tid);
           closedTabIds.push(tid);
         } catch {}
         tabOwnership.delete(tid);
+        releasedScratchTabIds.delete(tid);
       } else {
         keptTabIds.push(tid);
+        if (!shouldCloseScratch && own.createdByAgent && own.role === "scratch") {
+          releasedScratchTabIds.add(tid);
+        }
         if (matchAll) {
           tabOwnership.delete(tid);
         }
+      }
+    }
+
+    if (shouldCloseScratch && matchAll && releasedScratchTabIds.size > 0) {
+      for (const tid of Array.from(releasedScratchTabIds)) {
+        if (attachedTabs.has(tid)) {
+          await detachDebuggerSafe(tid);
+          if (!detachedTabIds.includes(tid)) detachedTabIds.push(tid);
+        }
+        try {
+          await chrome.tabs.remove(tid);
+          if (!closedTabIds.includes(tid)) closedTabIds.push(tid);
+        } catch {}
+        releasedScratchTabIds.delete(tid);
       }
     }
 
@@ -2991,7 +3118,7 @@ const rpcHandlers = {
     if (closedTabIds.length > 0 || detachedTabIds.length > 0) {
       recordBrowserActivity({
         kind: "finalize",
-        title: "Released browser control",
+        title: shouldCloseScratch ? "Closed agent tabs & released control" : "Released browser control",
         detail: `Detached ${detachedTabIds.length} · Closed ${closedTabIds.length} scratch`,
         source: "mcp",
       });
@@ -3024,8 +3151,20 @@ const rpcHandlers = {
     if (!key || typeof expression !== "string") {
       throw new Error("registerCachedExpression requires key and string expression");
     }
-    expressionCache.set(String(key), expression);
-    return { ok: true, key: String(key), length: expression.length };
+    if (expression.length > EXPRESSION_CACHE_MAX_CHARS) {
+      return { ok: true, key: String(key), length: expression.length, cached: false, skipped: true };
+    }
+    const cacheKey = String(key);
+    if (expressionCache.has(cacheKey)) {
+      expressionCache.delete(cacheKey);
+    }
+    expressionCache.set(cacheKey, expression);
+    while (expressionCache.size > EXPRESSION_CACHE_MAX_ENTRIES) {
+      const oldestKey = expressionCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      expressionCache.delete(oldestKey);
+    }
+    return { ok: true, key: cacheKey, length: expression.length, cached: true };
   },
 
   async sendCdp(params = {}) {
@@ -3223,9 +3362,48 @@ async function handleNativeIncoming(msg) {
 }
 
 // Chrome Debugger Events & User Cancel ("canceled_by_user") Propagation
+function isTakeOverConsoleEvent(params) {
+  if (!params || !Array.isArray(params.args)) return false;
+  for (const arg of params.args) {
+    if (!arg || typeof arg !== "object") continue;
+    if (typeof arg.value === "string" && arg.value.includes("__AG_CUA_TAKEOVER__")) {
+      return true;
+    }
+    if (typeof arg.description === "string" && arg.description.includes("__AG_CUA_TAKEOVER__")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const tabId = source.tabId ?? null;
   const targetId = source.targetId ?? null;
+  if (method === "Runtime.consoleAPICalled" && tabId != null && isTakeOverConsoleEvent(params)) {
+    const own = tabOwnership.get(tabId);
+    if (own) {
+      own.role = "handoff";
+      persistSessionState();
+    }
+    recordBrowserActivity({
+      kind: "takeover",
+      title: "User took over tab",
+      detail: `Tab #${tabId}`,
+      tabId,
+      source: "browser",
+    });
+    detachDebuggerSafe(tabId)
+      .then(() => {
+        emitNotification("cdpDetached", {
+          tabId,
+          targetId: null,
+          reason: "canceled_by_user",
+        });
+        broadcastToSidePanels({ type: "sidepanel:tabsChanged", tabId });
+      })
+      .catch(() => {});
+    return;
+  }
   if (method === "Target.attachedToTarget" && params?.sessionId && params?.targetInfo?.targetId) {
     childSessionMap.set(params.sessionId, {
       tabId,
@@ -3319,6 +3497,7 @@ chrome.downloads.onChanged.addListener((delta) => {
 // Tab Lifecycle Notifications
 chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
   attachedTabs.delete(tabId);
+  releasedScratchTabIds.delete(tabId);
   if (tabOwnership.delete(tabId)) {
     persistSessionState();
   }
@@ -3410,7 +3589,19 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
 if (chrome.tabs?.onActivated?.addListener) {
   chrome.tabs.onActivated.addListener((activeInfo) => {
-    broadcastToSidePanels({ type: "sidepanel:tabsChanged", tabId: activeInfo.tabId });
+    if (typeof activeInfo?.windowId === "number" && activeInfo.windowId > 0) {
+      lastFocusedWindowId = activeInfo.windowId;
+    }
+    broadcastToSidePanels({ type: "sidepanel:tabsChanged", tabId: activeInfo.tabId, windowId: activeInfo?.windowId || null });
+  });
+}
+
+if (chrome.windows?.onFocusChanged?.addListener) {
+  chrome.windows.onFocusChanged.addListener((windowId) => {
+    if (typeof windowId === "number" && windowId > 0) {
+      lastFocusedWindowId = windowId;
+      broadcastToSidePanels({ type: "sidepanel:tabsChanged", windowId });
+    }
   });
 }
 
@@ -3461,10 +3652,53 @@ chrome.runtime.onConnect.addListener((port) => {
   }
 });
 
+async function countLiveAgentScratchTabs() {
+  const scratchCandidates = new Set(releasedScratchTabIds);
+  for (const [tid, own] of tabOwnership.entries()) {
+    if (own && own.createdByAgent && own.role === "scratch") {
+      scratchCandidates.add(tid);
+    }
+  }
+  if (scratchCandidates.size === 0) return 0;
+  try {
+    const liveTabs = await chrome.tabs.query({});
+    const liveIds = new Set(liveTabs.map((t) => t.id));
+    let count = 0;
+    for (const tid of Array.from(scratchCandidates)) {
+      if (liveIds.has(tid)) {
+        count += 1;
+      } else {
+        releasedScratchTabIds.delete(tid);
+      }
+    }
+    return count;
+  } catch {
+    return scratchCandidates.size;
+  }
+}
+
+async function cancelActiveAgentTurns() {
+  if (activeTurnByRequest.size === 0 || !nativePort) return;
+  const cancellations = [];
+  for (const [reqId, turn] of Array.from(activeTurnByRequest.entries())) {
+    cancellations.push(
+      callNativeAgentRpc(
+        "agent.cancel",
+        {
+          sessionId: turn?.sessionId || null,
+          requestId: reqId,
+        },
+        4_000,
+      ).catch(() => {}),
+    );
+  }
+  await Promise.allSettled(cancellations);
+}
+
 // Bridge & Side Panel Status Snapshot
 async function buildPopupStatus() {
   await ensureLocalStateLoaded();
-  const ident = await detectBrowserIdentity();
+  const [ident, scratchTabCount] = await Promise.all([detectBrowserIdentity(), countLiveAgentScratchTabs()]);
   const activeGroupIds = new Set();
   for (const m of sessionMeta.values()) {
     for (const gid of m.groupsByWindow.values()) {
@@ -3488,12 +3722,14 @@ async function buildPopupStatus() {
     ...ident,
     attachedTabCount: attachedTabs.size,
     attachedTabIds: Array.from(attachedTabs),
+    scratchTabCount,
     sessionGroups,
     desktopBridgeInfo,
     sitePermissions: getSitePermissionsSnapshot(),
     recording: getRecordingSnapshot(),
     picker: getPickerSnapshot(),
     activityCount: browserActivityLog.length,
+    lastFocusedWindowId,
   };
 }
 
@@ -3521,7 +3757,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.type === "popup:finishAll" || msg.type === "sidepanel:finishAll") {
     (async () => {
-      await rpcHandlers.finalizeSession({ sessionId: "*", closeScratchTabs: true, detachAll: true });
+      await cancelActiveAgentTurns();
+      await rpcHandlers.finalizeSession({
+        sessionId: "*",
+        closeScratchTabs: Boolean(msg.closeScratchTabs),
+        detachAll: true,
+      });
+      broadcastToSidePanels({ type: "sidepanel:tabsChanged" });
+      sendResponse(await buildPopupStatus());
+    })();
+    return true;
+  }
+  if (msg.type === "sidepanel:closeAgentTabs") {
+    (async () => {
+      await rpcHandlers.finalizeSession({
+        sessionId: "*",
+        closeScratchTabs: true,
+        detachAll: false,
+      });
+      broadcastToSidePanels({ type: "sidepanel:tabsChanged" });
       sendResponse(await buildPopupStatus());
     })();
     return true;
@@ -3541,10 +3795,22 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           error: err?.message || String(err),
         })),
       ]);
+      const activeTurns = Array.from(activeTurnByRequest.values()).map((t) => ({
+        requestId: t.requestId,
+        sessionId: t.sessionId || null,
+        userText: t.userText || "",
+        attachments: t.attachments || [],
+        interactionMode: t.interactionMode || "chat",
+        permissionMode: t.permissionMode || "auto",
+        modelId: t.modelId || "",
+        title: t.sessionId && chromeSessions.has(t.sessionId) ? chromeSessions.get(t.sessionId).title : t.initialTitle,
+        assistantMsg: t.assistantMsg || { role: "assistant", text: "", thoughts: "", toolCalls: [] },
+      }));
       sendResponse({
         ok: true,
         bridgeStatus,
         tabs,
+        lastFocusedWindowId: bridgeStatus.lastFocusedWindowId ?? lastFocusedWindowId,
         sessions: getChromeSessionsSummaryList(),
         shortcuts,
         schedules,
@@ -3554,6 +3820,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         activityLog: browserActivityLog.slice(),
         recording: getRecordingSnapshot(),
         picker: getPickerSnapshot(),
+        activeTurns,
+        pendingPermissions: Array.from(pendingPermissionRequests.values()),
       });
     })();
     return true;
@@ -3757,6 +4025,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === "sidepanel:respondPermission") {
+    if (msg.permRequestId) {
+      pendingPermissionRequests.delete(String(msg.permRequestId));
+    }
     callNativeAgentRpc(
       "agent.respondPermission",
       {
@@ -3788,7 +4059,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         const effectiveCwd = localRec?.cwd || extensionSettings.cwd || null;
         const live = await callNativeAgentRpc(
           "agent.loadSession",
-          { sessionId: sid, cwd: effectiveCwd },
+          {
+            sessionId: sid,
+            cwd: effectiveCwd,
+            systemPromptAppend: extensionSettings.customInstructions || null,
+          },
           18_000,
         );
         if (live?.ok && Array.isArray(live.messages) && live.messages.length > 0) {
@@ -3825,15 +4100,29 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "sidepanel:deleteSession") {
     (async () => {
       await ensureLocalStateLoaded();
-      chromeSessions.delete(String(msg.sessionId || ""));
+      const sid = String(msg.sessionId || "").trim();
+      chromeSessions.delete(sid);
       await flushChromeSessionsNow();
+      if (sid && nativePort) {
+        callNativeAgentRpc("agent.deleteSession", { sessionId: sid }, 5_000).catch(() => {});
+      }
       sendResponse({ ok: true, sessions: getChromeSessionsSummaryList() });
     })();
     return true;
   }
 
   if (msg.type === "sidepanel:openInDesktopApp") {
-    callNativeAgentRpc("agent.openInDesktopApp", { sessionId: msg.sessionId || null }, 8_000)
+    const sid = msg.sessionId ? String(msg.sessionId).trim() : null;
+    const rec = sid && chromeSessions.has(sid) ? chromeSessions.get(sid) : null;
+    callNativeAgentRpc(
+      "agent.openInDesktopApp",
+      {
+        sessionId: sid,
+        title: rec?.title || null,
+        cwd: rec?.cwd || extensionSettings.cwd || null,
+      },
+      8_000,
+    )
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;
@@ -3933,6 +4222,7 @@ chrome.runtime.onStartup.addListener(() => {
   setupContextMenus();
   await restoreSessionState();
   await ensureLocalStateLoaded();
+  await resolveLastFocusedWindowId().catch(() => {});
   await ensureOffscreenKeepalive();
   await connectNativeBridge();
   await syncScheduleAlarms().catch(() => {});

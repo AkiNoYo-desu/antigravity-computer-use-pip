@@ -31,18 +31,18 @@ find_node22() {
     "$HOME/.local/share/mise/shims/node"
   )
 
-  # Search nvm versions (newest first)
+  # Search nvm versions (newest first, BSD & GNU sort compatible)
   if [[ -d "$HOME/.nvm/versions/node" ]]; then
     while IFS= read -r p; do
-      candidates+=("$p")
-    done < <(ls -1d "$HOME/.nvm/versions/node"/v*/bin/node 2>/dev/null | sort -rV || true)
+      [[ -n "$p" ]] && candidates+=("$p")
+    done < <(ls -1d "$HOME/.nvm/versions/node"/v*/bin/node 2>/dev/null | sed 's/.*\/v//' | sort -t. -k1,1nr -k2,2nr -k3,3nr | sed "s#^#$HOME/.nvm/versions/node/v#" || true)
   fi
 
-  # Search fnm installations (newest first)
+  # Search fnm installations (newest first, BSD & GNU sort compatible)
   if [[ -d "$HOME/Library/Application Support/fnm/node-versions" ]]; then
     while IFS= read -r p; do
-      candidates+=("$p")
-    done < <(ls -1d "$HOME/Library/Application Support/fnm/node-versions"/v*/installation/bin/node 2>/dev/null | sort -rV || true)
+      [[ -n "$p" ]] && candidates+=("$p")
+    done < <(ls -1d "$HOME/Library/Application Support/fnm/node-versions"/v*/installation/bin/node 2>/dev/null | sed 's/.*\/v//' | sort -t. -k1,1nr -k2,2nr -k3,3nr | sed "s#^#$HOME/Library/Application Support/fnm/node-versions/v#" || true)
   fi
 
   for bin in "${candidates[@]}"; do

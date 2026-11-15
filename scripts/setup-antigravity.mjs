@@ -34,6 +34,7 @@ const args = new Set(process.argv.slice(2));
 const isUninstall = args.has("--uninstall");
 const isDryRun = args.has("--dry-run");
 const isCheckOnly = args.has("--check");
+const useCopyPlugin = args.has("--copy");
 const promptPermissions = !args.has("--no-prompt-permissions") && !isDryRun && !isCheckOnly;
 
 const configFlagIdx = process.argv.indexOf("--config");
@@ -133,8 +134,72 @@ function writeJsonAtomic(filePath, obj) {
   fs.renameSync(tmpPath, filePath);
 }
 
+function buildDynamicNodeShim(fallbackNodePath, nativeHostScript) {
+  return `#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+FALLBACK_NODE="${fallbackNodePath}"
+NATIVE_HOST_SCRIPT="${nativeHostScript}"
+
+is_node22() {
+  local bin="$1"
+  [[ -x "$bin" ]] || return 1
+  local major
+  major="$("$bin" -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)"
+  [[ "$major" -ge 22 ]]
+}
+
+find_node22() {
+  local candidates=()
+
+  if command -v node >/dev/null 2>&1; then
+    candidates+=("$(command -v node)")
+  fi
+  candidates+=(
+    "/opt/homebrew/bin/node"
+    "/usr/local/bin/node"
+    "$HOME/.volta/bin/node"
+    "$HOME/.asdf/shims/node"
+    "$HOME/.local/share/mise/shims/node"
+  )
+
+  if [[ -d "$HOME/.nvm/versions/node" ]]; then
+    while IFS= read -r p; do
+      [[ -n "$p" ]] && candidates+=("$p")
+    done < <(ls -1d "$HOME/.nvm/versions/node"/v*/bin/node 2>/dev/null | sed 's#.*/v##' | sort -t. -k1,1nr -k2,2nr -k3,3nr | sed "s#^#$HOME/.nvm/versions/node/v#" || true)
+  fi
+
+  if [[ -d "$HOME/Library/Application Support/fnm/node-versions" ]]; then
+    while IFS= read -r p; do
+      [[ -n "$p" ]] && candidates+=("$p")
+    done < <(ls -1d "$HOME/Library/Application Support/fnm/node-versions"/v*/installation/bin/node 2>/dev/null | sed 's#.*/v##' | sort -t. -k1,1nr -k2,2nr -k3,3nr | sed "s#^#$HOME/Library/Application Support/fnm/node-versions/v#" || true)
+  fi
+
+  candidates+=("$FALLBACK_NODE")
+
+  for bin in "\${candidates[@]}"; do
+    if is_node22 "$bin"; then
+      echo "$bin"
+      return 0
+    fi
+  done
+  return 1
+}
+
+NODE_BIN="$(find_node22 || true)"
+if [[ -z "$NODE_BIN" ]]; then
+  echo "antigravity-native-host: Node.js >= 22 not found (checked PATH, Homebrew, nvm, fnm, volta, asdf, mise, and $FALLBACK_NODE)" >&2
+  exit 127
+fi
+
+exec "$NODE_BIN" "$NATIVE_HOST_SCRIPT" "$@"
+`;
+}
+
 function installNativeMessagingBridge(nodePath, { dryRun = false } = {}) {
-  const shimContent = `#!/usr/bin/env bash\nexport PATH="$HOME/.local/bin:$HOME/.antigravity/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"\nexec "${nodePath}" "${NATIVE_HOST_SCRIPT}" "$@"\n`;
+  const shimContent = buildDynamicNodeShim(nodePath, NATIVE_HOST_SCRIPT);
   const hostManifest = {
     name: NATIVE_HOST_NAME,
     description: "Antigravity Browser Extension Native Messaging Bridge",
@@ -186,23 +251,51 @@ function uninstallNativeMessagingBridge({ dryRun = false } = {}) {
   return removed;
 }
 
-function syncAntigravityPluginBundle(destDir, { dryRun = false } = {}) {
+function removePathSafe(targetPath) {
+  let stat = null;
+  try {
+    stat = fs.lstatSync(targetPath);
+  } catch {
+    return false;
+  }
+  if (stat.isSymbolicLink()) {
+    fs.unlinkSync(targetPath);
+  } else {
+    fs.rmSync(targetPath, { recursive: true, force: true });
+  }
+  return true;
+}
+
+function syncAntigravityPluginBundle(destDir, { dryRun = false, copy = false } = {}) {
   if (!fs.existsSync(PLUGIN_SRC_DIR)) {
     throw new Error(`Plugin bundle directory missing at ${PLUGIN_SRC_DIR}`);
   }
   if (dryRun) {
-    console.log(`[Dry Run] Would sync Antigravity plugin bundle to ${destDir}`);
-    return;
+    console.log(
+      `[Dry Run] Would ${copy ? "copy" : "symlink"} Antigravity plugin bundle (${PLUGIN_SRC_DIR}) -> ${destDir}`,
+    );
+    return copy ? "copy" : "symlink";
   }
   fs.mkdirSync(path.dirname(destDir), { recursive: true });
+  removePathSafe(destDir);
+  if (!copy) {
+    try {
+      fs.symlinkSync(PLUGIN_SRC_DIR, destDir, "dir");
+      return "symlink";
+    } catch (err) {
+      console.warn(
+        `⚠️  Could not create plugin symlink (${err?.code || err?.message}); falling back to copy.`,
+      );
+    }
+  }
   const stagingDir = `${destDir}.tmp.${process.pid}`;
   fs.rmSync(stagingDir, { recursive: true, force: true });
   fs.cpSync(PLUGIN_SRC_DIR, stagingDir, {
     recursive: true,
     filter: (src) => !path.basename(src).startsWith(".DS_Store"),
   });
-  fs.rmSync(destDir, { recursive: true, force: true });
   fs.renameSync(stagingDir, destDir);
+  return "copy";
 }
 
 async function verifyServerAndPermissions({ requestPrompt = false } = {}) {
@@ -339,11 +432,34 @@ async function main() {
       `${isDryRun ? "[Dry Run] Would remove" : "Removed"} ${removedHosts} NativeMessagingHost manifest(s) (${NATIVE_HOST_NAME}).`,
     );
 
-    if (fs.existsSync(pluginDestDir)) {
+    let pluginExists = false;
+    try {
+      fs.lstatSync(pluginDestDir);
+      pluginExists = true;
+    } catch {}
+    if (pluginExists) {
       if (!isDryRun) {
-        fs.rmSync(pluginDestDir, { recursive: true, force: true });
+        removePathSafe(pluginDestDir);
       }
       console.log(`${isDryRun ? "[Dry Run] Would remove" : "Removed"} plugin bundle at ${pluginDestDir}`);
+    }
+
+    const cachedMcpDirs = [
+      path.join(HOME_DIR, ".gemini", "antigravity", "mcp", "computer-use"),
+      path.join(HOME_DIR, ".gemini", "antigravity-cli", "mcp", "computer-use"),
+    ];
+    for (const cacheDir of cachedMcpDirs) {
+      let exists = false;
+      try {
+        fs.lstatSync(cacheDir);
+        exists = true;
+      } catch {}
+      if (exists) {
+        if (!isDryRun) {
+          removePathSafe(cacheDir);
+        }
+        console.log(`${isDryRun ? "[Dry Run] Would remove" : "Removed"} cached MCP directory at ${cacheDir}`);
+      }
     }
     return;
   }
@@ -364,9 +480,12 @@ async function main() {
       console.log(`   ${hostTargets.map((t) => t.browser).join(", ")}`);
     }
 
-    syncAntigravityPluginBundle(pluginDestDir, { dryRun: isDryRun });
+    const pluginMode = syncAntigravityPluginBundle(pluginDestDir, {
+      dryRun: isDryRun,
+      copy: useCopyPlugin,
+    });
     if (!isDryRun) {
-      console.log(`✅ Installed Antigravity plugin bundle:`);
+      console.log(`✅ Installed Antigravity plugin bundle (${pluginMode}):`);
       console.log(`   ${pluginDestDir}`);
     }
 

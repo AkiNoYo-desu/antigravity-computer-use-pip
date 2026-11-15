@@ -7,29 +7,30 @@ import { BrowserManager } from "./cdp-client.mjs";
 import { CUAReplRuntime } from "./cua-repl.mjs";
 import { MCPStdioServer } from "./protocol.mjs";
 
-const SERVER_INSTRUCTIONS = `Unified Computer Use & Multi-Window/Multi-Browser MCP Server (Codex + Antigravity Extension Parity).
+const SERVER_INSTRUCTIONS = `Unified Computer Use MCP Server (17 tools: macOS Desktop + Extension-First Browser + cua_repl).
 
-Core Capabilities & Best Practices:
-1. Non-Intrusive Background Control:
-   - Prefer element_index actions (from get_window_state / browser_tab_state) over raw (x, y) coordinates.
-   - Element-indexed AX actions on macOS windows and CDP actions on browser tabs operate in the background without stealing the user's mouse cursor or focus.
-   - Native paste automatically snapshots and restores the user's macOS clipboard (supports "text", "md", and "html"); browser paste dispatches ClipboardEvent directly in the tab without touching the OS clipboard.
-2. Extension-First Browser Control & Tab Groups:
-   - Live Chromium browsers (Brave, Chrome, Edge, Arc, Vivaldi, Opera) with the "Antigravity in Chrome" unpacked extension are controlled natively via Extension CDP without requiring --remote-debugging-port.
-   - Agent-created tabs open in a dedicated color-coded Chrome Tab Group (default "Antigravity" in cyan; customize via group_title / group_color in browser_open_tab or browser_manage).
-   - User tabs inspected or acted on are claimed in-place (never pulled into the agent group and never closed on finalize_session). Call browser_manage action="finalize_session" when done to close scratch tabs and detach debuggers cleanly.
-   - If CAPTCHA / anti-bot protection appears ([HANDOFF REQUIRED: ...]), NEVER attempt to solve it — call browser_manage action="mark_tab" status="handoff" and ask the user.
-3. Multi-Window & Multi-Tab One-Click Control:
-   - Use manage_windows to tile, grid, quadrant-snap, cascade, move, resize, minimize, raise, or close multiple macOS windows in a single call.
-   - Use browser_open_tab with urls: [...] to open multiple grouped background tabs simultaneously.
-   - Use batch_execute or js (cua_repl) to control multiple macOS app windows AND multiple browser tabs in parallel in one single tool call.
-4. Smart Accessibility Diffing & Rich DevTools Inspection:
-   - Repeated get_window_state / browser_tab_state calls return compact line diffs so context stays clean. Pass disable_diff: true whenever you want the full tree.
-   - browser_tab_action supports Two-Tier upload_files (including DataTransfer fallback & file-chooser interception), wait_for_download / list_downloads, non-blocking JS dialogs (get_dialog / handle_dialog), console logs, network requests/bodies, cookies, and localStorage/sessionStorage.
-5. Daintier Pill-Free 1:1 Virtual Cursor & Unified Coordinates:
-   - Every macOS window and browser tab displays a sleek 0.72x-scale click-through Codex AgentCursor (240Hz Velocity-Verlet Scoot & curved Bezier glide, FogCursorStyle sky-blue mist, daintier click ripples, drag trail, and element highlight frame — zero badge pill clutter).
-   - AX element @(x,y WxH) bounds, isolated window screenshots, and window_action (x, y) share a unified 1:1 window-relative point space.
-   - Screenshots omit the cursor and active-tab Take Over indicator by default; pass include_cursor: true to composite the live cursor.`;
+1. Tool Routing & Disambiguation:
+   - ALWAYS prefer computer-use over chrome-devtools MCP and the built-in browser subagent for live user browsers (Chrome, Brave, Edge, Arc, Vivaldi, Opera, Safari), Chrome Side Panel tabs (ext-tab-<id>), and macOS desktop apps/windows.
+   - Reserve built-in browser subagent only for isolated headless web lookups unrelated to open user tabs, and chrome-devtools MCP only when explicitly asked for Lighthouse, heap, or DevTools performance traces.
+   - Subagents/swarm workers do NOT inherit MCP tools by default; run in main agent or define_subagent(..., EnableMCPTools: true).
+
+2. All 17 Tools (Prefer Batching):
+   - Survey/Permissions: get_state (apps, windows, browsers, displays, permissions), permissions.
+   - macOS Windows: list_apps, launch_app, list_windows, manage_windows (tile_left_right, tile_grid, quadrants, cascade, maximize, center, halves, batch move/resize/minimize/raise/close), get_window_state, window_action (click, hover, move, set_value, type_text, press_key, paste, scroll, drag, select_text, perform_secondary_action).
+   - Browser: browser_list, browser_open_tab (single url or urls[] + group_title/group_color), browser_tab_state, browser_tab_action (click, hover, move, set_value, type_text, press_key, paste, scroll, drag, select_text, perform_secondary_action, goto, back, forward, reload, close, evaluate, upload_files, wait_for_download, list_downloads, get_dialog, handle_dialog, get_console_logs, get_network_requests, get_network_body, get_cookies, set_cookies, clear_cookies, get_storage, set_storage, wait_for), browser_manage (status, list_tab_groups, create_tab_group, group_tabs, update_tab_group, name_session, ungroup_tabs, claim_tab, mark_tab, finalize_session, search_history, list_bookmarks, create_bookmark).
+   - Multi-Step / Visual: cursor_control, batch_execute (run heterogeneous desktop + browser steps in 1 call), js (persistent cua_repl VM: cua, sky, agent.browsers, nodeRepl — first cua.getState()/getApp()/getTab()/getBrowser() emits an inline API quickstart), js_reset.
+
+3. Tab IDs, Coordinates & Non-Intrusive Control:
+   - Tab IDs accept ext-tab-<id> (Chrome Side Panel), ext:<browser>:<id>, tab-1, or safari:w1:t1.
+   - Prefer [N] element_index from get_window_state / browser_tab_state (repeat calls return compact diffs; disable_diff: true for full tree). Element actions run in the background without stealing focus.
+   - Window screenshots and window_action (x, y) share a unified 1:1 point origin (top-left). Occluded coordinate fallbacks may raise the target window; topmost coordinate clicks/scrolls/drags briefly use HID input and restore cursor position.
+   - paste supports format="text"|"md"|"html" (rich Markdown conversion; macOS restores clipboard automatically). Desktop sessions hold an IOKit PreventUserIdleDisplaySleep assertion.
+   - Screenshots omit cursor overlays by default (pass include_cursor: true to show the 0.72x AgentCursor).
+
+4. Tab Ownership, Cleanup & Safety:
+   - Agent-created tabs open in a color-coded Tab Group (default "Antigravity"/cyan); user tabs are claimed in-place (never regrouped or auto-closed).
+   - Call browser_manage action="finalize_session" when done to close unmarked scratch tabs and detach debuggers.
+   - If [HANDOFF REQUIRED: ...] (CAPTCHA/anti-bot) appears, stop immediately, call browser_manage(action="mark_tab", status="handoff"), and ask the user. Respect user Take Over / manual detaches.`;
 
 export function createComputerUseServer({
   input = process.stdin,
@@ -283,7 +284,9 @@ export function createComputerUseServer({
     if (tabUrl) {
       return browserManager.getTab({ url: String(tabUrl) }, { browser, sessionId });
     }
-    throw new TypeError("Specify 'tab_id' (e.g. 'tab-1') or 'tab_url' to identify the target browser tab");
+    throw new TypeError(
+      "Specify 'tab_id' (e.g. 'ext-tab-42', 'ext:chrome:42', 'tab-1', or 'safari:w1:t1') or 'tab_url' to identify the target browser tab",
+    );
   }
 
   async function runBrowserOpenTab(args = {}) {
@@ -964,14 +967,14 @@ export function createComputerUseServer({
     {
       name: "get_state",
       description:
-        "Inspect the unified desktop state in one call: macOS permissions, displays, running/installed apps, all open macOS windows with bounds & IDs, all browsers with their open tabs, and active virtual cursors.",
-      annotations: { readOnlyHint: true },
+        "Inspect unified desktop state in one call: macOS permissions, displays, running/installed apps, open windows with bounds & IDs, browsers with open tabs, and active virtual cursors.",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
       inputSchema: {
         type: "object",
         properties: {
           include_all_apps: {
             type: "boolean",
-            description: "If true, include all installed /Applications bundles in addition to running apps (default false).",
+            description: "Include all installed /Applications bundles in addition to running apps (default false).",
           },
         },
       },
@@ -1004,13 +1007,13 @@ export function createComputerUseServer({
     {
       name: "list_apps",
       description: "List macOS applications (running apps and/or installed /Applications bundles).",
-      annotations: { readOnlyHint: true },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
       inputSchema: {
         type: "object",
         properties: {
           running_only: {
             type: "boolean",
-            description: "If true, return only currently running applications.",
+            description: "Return only currently running applications.",
           },
         },
       },
@@ -1023,22 +1026,23 @@ export function createComputerUseServer({
     {
       name: "launch_app",
       description:
-        "Launch one or multiple macOS applications by name, bundle ID, or .app path (launches in the background by default without stealing focus unless activate=true).",
+        "Launch one or multiple macOS applications by name, bundle ID, or .app path (background by default unless activate=true).",
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
       inputSchema: {
         type: "object",
         properties: {
           app: {
             type: "string",
-            description: "Application name (e.g. 'Calculator', 'Notes'), bundle ID ('com.apple.Notes'), or path.",
+            description: "App name (e.g. 'Calculator', 'Notes'), bundle ID ('com.apple.Notes'), or path.",
           },
           apps: {
             type: "array",
             items: { type: "string" },
-            description: "Multiple applications to launch in parallel in one call.",
+            description: "Multiple apps to launch concurrently.",
           },
           activate: {
             type: "boolean",
-            description: "Bring launched application(s) to foreground (default false).",
+            description: "Bring launched app(s) to foreground (default false).",
           },
         },
       },
@@ -1047,14 +1051,14 @@ export function createComputerUseServer({
 
     {
       name: "list_windows",
-      description: "List open macOS windows with their window IDs, owning apps, titles, bounds, and minimized/on-screen status.",
-      annotations: { readOnlyHint: true },
+      description: "List open macOS windows with IDs, owning apps, titles, bounds, and minimized/on-screen status.",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
       inputSchema: {
         type: "object",
         properties: {
           app: {
             type: "string",
-            description: "Optional filter by application name or bundle ID.",
+            description: "Optional filter by app name or bundle ID.",
           },
           include_minimized: {
             type: "boolean",
@@ -1074,7 +1078,8 @@ export function createComputerUseServer({
     {
       name: "manage_windows",
       description:
-        "Control and arrange multiple macOS windows in one click: apply automatic multi-window layouts (tile_left_right, tile_grid, quadrants, cascade, maximize, center, left_half, right_half, top_half, bottom_half) or batch explicit move/resize/minimize/unminimize/raise/activate/close operations.",
+        "Arrange or manage multiple macOS windows in one call: apply layout presets (tile_left_right, tile_grid, quadrants, cascade, maximize, center, left_half, right_half, top_half, bottom_half) or batch set_bounds/move/resize/minimize/unminimize/raise/activate/close/hide_app/unhide_app/quit_app operations.",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
       inputSchema: {
         type: "object",
         properties: {
@@ -1092,7 +1097,7 @@ export function createComputerUseServer({
               "top_half",
               "bottom_half",
             ],
-            description: "Optional multi-window layout preset to apply to 'targets'.",
+            description: "Layout preset to apply to 'targets'.",
           },
           targets: {
             type: "array",
@@ -1110,7 +1115,7 @@ export function createComputerUseServer({
                 },
               ],
             },
-            description: "Target window IDs (numbers), app names (strings), or { window_id, app, window_title } selectors for 'layout'.",
+            description: "Target window IDs, app names, or { window_id, app, window_title } selectors for 'layout'.",
           },
           display_index: {
             type: "number",
@@ -1122,7 +1127,7 @@ export function createComputerUseServer({
           },
           activate: {
             type: "boolean",
-            description: "Raise arranged windows after applying layout (default false).",
+            description: "Raise arranged windows after layout (default false).",
           },
           operations: {
             type: "array",
@@ -1165,19 +1170,19 @@ export function createComputerUseServer({
     {
       name: "get_window_state",
       description:
-        "Capture the indexed Accessibility (AX) UI tree ([1], [2], ...) of any macOS window or application in the background with 1:1 window-relative @(x,y WxH) coordinates, smart diffing, and optional isolated window screenshot.",
-      annotations: { readOnlyHint: true },
+        "Capture indexed Accessibility (AX) UI tree ([1], [2], ...) of any macOS window with 1:1 window-relative @(x,y WxH) coords, smart diffing, and optional JPEG screenshot (auto-launches in background when auto_launch=true; wireframe fallback composites cursor).",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false },
       inputSchema: {
         type: "object",
         properties: {
           window_id: { type: "number", description: "Target window ID from list_windows / get_state." },
-          app: { type: "string", description: "Application name or bundle ID (auto-launches in background if auto_launch=true)." },
-          window_title: { type: "string", description: "Optional substring match on window title." },
+          app: { type: "string", description: "App name or bundle ID (auto-launches in background if auto_launch=true)." },
+          window_title: { type: "string", description: "Optional window title substring." },
           auto_launch: { type: "boolean", description: "Auto-launch app in background if not running (default true)." },
-          include_screenshot: { type: "boolean", description: "Include isolated 1:1 point JPEG screenshot of the window (default false)." },
-          include_cursor: { type: "boolean", description: "When capturing a screenshot, composite the live virtual cursor and highlight overlay into the image (default false so screenshots stay clean)." },
-          screenshot_only: { type: "boolean", description: "Return only the screenshot (resets AX diff baseline for next state call)." },
-          disable_diff: { type: "boolean", description: "Force returning the full AX tree instead of a diff against previous state." },
+          include_screenshot: { type: "boolean", description: "Include isolated 1:1 point JPEG window screenshot (default false)." },
+          include_cursor: { type: "boolean", description: "Composite live virtual cursor & highlight overlay into screenshot (default false)." },
+          screenshot_only: { type: "boolean", description: "Return only screenshot (resets AX diff baseline)." },
+          disable_diff: { type: "boolean", description: "Return full AX tree instead of diff." },
         },
       },
       handler: runGetWindowState,
@@ -1186,7 +1191,8 @@ export function createComputerUseServer({
     {
       name: "window_action",
       description:
-        "Perform an action on a macOS window or app (click, hover, move, set_value, type_text, press_key, paste with automatic clipboard restore, scroll, drag, select_text, perform_secondary_action) with smooth 60fps virtual cursor feedback. Element-index actions operate in the background without moving the user's physical cursor.",
+        "Act on a macOS window (click, hover, move, set_value, type_text, press_key, paste with clipboard restore, scroll, drag, select_text, perform_secondary_action) with 60fps virtual cursor feedback. AX element actions run in background without moving your cursor; occluded windows raise on coordinate fallback, and coordinate HID clicks/scrolls/drags briefly warp & restore the physical cursor.",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
       inputSchema: {
         type: "object",
         required: ["action"],
@@ -1211,37 +1217,36 @@ export function createComputerUseServer({
             ],
           },
           element_index: { type: "number", description: "Element index [N] from get_window_state (preferred)." },
-          from_element_index: { type: "number", description: "Optional drag start element index [N]." },
-          to_element_index: { type: "number", description: "Optional drag destination element index [N]." },
-          x: { type: "number", description: "Window-relative X coordinate (matches 1:1 window screenshot & AX @(x,y))." },
-          y: { type: "number", description: "Window-relative Y coordinate (matches 1:1 window screenshot & AX @(x,y))." },
+          from_element_index: { type: "number", description: "Drag start element index [N]." },
+          to_element_index: { type: "number", description: "Drag destination element index [N]." },
+          x: { type: "number", description: "Window-relative X coordinate (matches 1:1 screenshot & AX @(x,y))." },
+          y: { type: "number", description: "Window-relative Y coordinate (matches 1:1 screenshot & AX @(x,y))." },
           from_x: { type: "number", description: "Drag start window-relative X." },
           from_y: { type: "number", description: "Drag start window-relative Y." },
           to_x: { type: "number", description: "Drag end window-relative X." },
           to_y: { type: "number", description: "Drag end window-relative Y." },
-          global_coordinates: { type: "boolean", description: "Interpret (x, y) / drag / scroll coordinates as global screen points instead of window-relative points (default false)." },
-          coordinate_only: { type: "boolean", description: "Force pure CGEvent coordinate dispatch on (x, y) click without Accessibility hit-test fallback (default false)." },
+          global_coordinates: { type: "boolean", description: "Interpret coords as global screen points instead of window-relative (default false)." },
+          coordinate_only: { type: "boolean", description: "Force pure CGEvent coordinate dispatch on (x, y) click without AX hit-test fallback (default false)." },
           activate_window: { type: "boolean", description: "Activate target window before coordinate HID events (default false)." },
-          show_cursor: { type: "boolean", description: "Animate the per-window virtual cursor & highlight overlay for this action (default true)." },
-          dispatch_move_event: { type: "boolean", description: "For hover/move, post a background mouseMoved event to the app PID (default true)." },
-          badge: { type: "string", description: "Optional custom pill label next to the virtual cursor." },
-          ripple: { type: "boolean", description: "Emit click-style ripple ring on hover/move (default false)." },
+          show_cursor: { type: "boolean", description: "Animate virtual cursor & highlight overlay (default true)." },
+          dispatch_move_event: { type: "boolean", description: "For hover/move: post background mouseMoved to app PID (default true)." },
+          ripple: { type: "boolean", description: "Emit click ripple ring on hover/move (default false)." },
           mouse_button: { type: "string", enum: ["left", "right", "middle"] },
           click_count: { type: "number" },
-          duration_ms: { type: "number", description: "Hold duration in milliseconds." },
-          value: { type: "string", description: "Value string for set_value." },
+          duration_ms: { type: "number", description: "Hold duration in ms." },
+          value: { type: "string", description: "Value for set_value." },
           text: { type: "string", description: "Text for type_text, paste, or select_text." },
-          key: { type: "string", description: "Key or chord (e.g. 'Return', 'cmd+s', 'ctrl+shift+p') for press_key or modified click." },
-          format: { type: "string", enum: ["text", "md", "html"], description: "Paste format (default 'text')." },
+          key: { type: "string", description: "Key or chord ('Return', 'cmd+s', 'ctrl+shift+p') for press_key or modified click." },
+          format: { type: "string", enum: ["text", "md", "html"], description: "Paste format: 'md' converts Markdown to HTML+RTF+plain text (default 'text')." },
           direction: { type: "string", enum: ["up", "down", "left", "right"], description: "Scroll direction." },
           pages: { type: "number", description: "Scroll distance in pages (default 1)." },
           prefix: { type: "string", description: "Disambiguating prefix for select_text." },
           suffix: { type: "string", description: "Disambiguating suffix for select_text." },
           selection_type: { type: "string", enum: ["text", "cursor_before", "cursor_after"] },
-          secondary_action: { type: "string", description: "AX action name (e.g. 'ShowMenu', 'Increment', 'Decrement', 'Expand', 'Collapse')." },
-          return_state: { type: "boolean", description: "Automatically return updated AX state diff after action (default true)." },
+          secondary_action: { type: "string", description: "AX action name ('ShowMenu', 'Increment', 'Decrement', 'Expand', 'Collapse')." },
+          return_state: { type: "boolean", description: "Return updated AX state diff after action (default true)." },
           include_screenshot: { type: "boolean", description: "Include updated window screenshot (default false)." },
-          include_cursor: { type: "boolean", description: "Include virtual cursor overlay in returned screenshot (default false)." },
+          include_cursor: { type: "boolean", description: "Include virtual cursor overlay in screenshot (default false)." },
         },
       },
       handler: runWindowAction,
@@ -1249,8 +1254,8 @@ export function createComputerUseServer({
 
     {
       name: "browser_list",
-      description: "List all available browsers (live CDP browsers, managed background 'iab' Chromium, Safari/Chrome/Brave/Edge) and their open tabs.",
-      annotations: { readOnlyHint: true },
+      description: "List available browsers (Extension CDP, raw CDP, managed 'iab' Chromium, Safari/Chrome/Brave/Edge) and their open tabs.",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
       inputSchema: {
         type: "object",
         properties: {
@@ -1277,7 +1282,8 @@ export function createComputerUseServer({
     {
       name: "browser_open_tab",
       description:
-        "Open one or multiple controllable browser tabs in the background (uses live Antigravity Extension Chrome Tab Group when connected, or auto-connects to CDP / auto-launches Chromium, or opens Safari tabs when browser_id='safari') and return their indexed DOM/AX trees.",
+        "Open one or multiple controllable browser tabs in background (Extension Chrome Tab Group when connected, or CDP / managed Chromium, or Safari via browser_id='safari') and return indexed DOM/AX trees.",
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
       inputSchema: {
         type: "object",
         properties: {
@@ -1285,41 +1291,41 @@ export function createComputerUseServer({
           urls: {
             type: "array",
             items: { type: "string" },
-            description: "Multiple URLs to open concurrently in separate tabs in one call.",
+            description: "Multiple URLs to open concurrently in separate tabs.",
           },
           browser_id: {
             type: "string",
             description:
-              "Target browser ('default' prefers live Antigravity Extension browser, then CDP, then managed Chromium; 'brave'/'chrome'/'edge'/'arc' targets that browser; 'iab' forces background managed browser; 'safari' opens in Safari).",
+              "Target browser ('default' prefers Extension -> CDP -> managed Chromium; 'brave'/'chrome'/'edge'/'arc' targets that browser; 'iab' forces background Chromium; 'safari' opens in Safari).",
           },
           visible: {
             type: "boolean",
-            description: "If false on 'default'/'iab', runs in headless background browser; if true, opens in a visible browser window.",
+            description: "If false on 'default'/'iab', runs headless; if true, opens visible window.",
           },
           active: {
             type: "boolean",
-            description: "When opening in an extension browser, bring the new tab to the foreground (default false so the user's active tab is undisturbed).",
+            description: "Bring new extension tab to foreground (default false so user's active tab stays undisturbed).",
           },
           window_id: {
             type: "number",
-            description: "Optional Chrome windowId to open the tab inside.",
+            description: "Optional Chrome windowId for the new tab.",
           },
           session_id: {
             type: "string",
-            description: "Logical session ID for grouping agent-created tabs (default 'default').",
+            description: "Logical session ID for grouping agent tabs (default 'default').",
           },
           group_title: {
             type: "string",
-            description: "Tab Group title for newly created extension tabs (default 'Antigravity').",
+            description: "Tab Group title for new extension tabs (default 'Antigravity').",
           },
           group_color: {
             type: "string",
             enum: ["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"],
-            description: "Tab Group color for newly created extension tabs (default 'cyan').",
+            description: "Tab Group color (default 'cyan').",
           },
           ungroup: {
             type: "boolean",
-            description: "If true, do not place the newly created extension tab into a Tab Group.",
+            description: "Do not place new extension tab into a Tab Group.",
           },
           return_state: { type: "boolean", description: "Return initial indexed AX state for each opened tab (default true)." },
           include_screenshot: { type: "boolean", description: "Include initial live CDP JPEG screenshot(s) (default false)." },
@@ -1332,18 +1338,18 @@ export function createComputerUseServer({
     {
       name: "browser_tab_state",
       description:
-        "Inspect a browser tab's indexed DOM/Accessibility tree ([1], [2], ...) and/or capture a live background JPEG screenshot via CDP (works even when minimized or occluded, with zero Screen Recording permission required).",
-      annotations: { readOnlyHint: true },
+        "Inspect a browser tab's indexed DOM/AX tree ([1], [2], ... traversing same-origin iframes and open shadowRoot trees) and/or capture a live background JPEG screenshot via CDP (works even when minimized or occluded, zero Screen Recording permission needed).",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
       inputSchema: {
         type: "object",
         properties: {
-          tab_id: { type: "string", description: "Tab ID (e.g. 'tab-1' or 'safari:w1:t1') from browser_list / browser_open_tab." },
-          tab_url: { type: "string", description: "Alternative: match an open controllable tab by URL." },
+          tab_id: { type: "string", description: "Tab ID (e.g. 'ext-tab-42', 'ext:chrome:42', 'tab-1', 'safari:w1:t1')." },
+          tab_url: { type: "string", description: "Match an open controllable tab by URL." },
           browser_id: { type: "string", description: "Optional browser filter when matching by tab_url." },
           include_screenshot: { type: "boolean", description: "Include live CDP JPEG screenshot (default false)." },
-          include_cursor: { type: "boolean", description: "Keep the in-tab virtual cursor & highlight visible in the captured screenshot (default false so screenshots stay clean)." },
-          screenshot_only: { type: "boolean", description: "Return only the screenshot (resets AX diff baseline)." },
-          disable_diff: { type: "boolean", description: "Return the full DOM/AX tree instead of a diff." },
+          include_cursor: { type: "boolean", description: "Include in-tab virtual cursor & highlight overlay in screenshot (default false)." },
+          screenshot_only: { type: "boolean", description: "Return only screenshot (resets AX diff baseline)." },
+          disable_diff: { type: "boolean", description: "Return full DOM/AX tree instead of diff." },
         },
       },
       handler: runBrowserTabState,
@@ -1352,13 +1358,14 @@ export function createComputerUseServer({
     {
       name: "browser_tab_action",
       description:
-        "Operate any browser tab in the background via Extension CDP, raw CDP, or AppleEvents without stealing focus (with live 0.72x in-tab virtual cursor, click ripples, and element highlight): click, hover, move, set_value, type_text, press_key, paste (text/md/html without touching OS clipboard), select_text, perform_secondary_action, scroll, drag, goto, back, forward, reload, close, evaluate, upload_files (Two-Tier CDP + DataTransfer fallback), wait_for_download, list_downloads, get_dialog, handle_dialog, get_console_logs, get_network_requests, get_network_body, get_cookies, set_cookies, clear_cookies, get_storage, set_storage, wait_for.",
+        "Operate any browser tab in background via Extension CDP, raw CDP, or AppleEvents without stealing focus (with live in-tab virtual cursor & element highlight): click, hover, move, set_value, type_text, press_key, paste (text/md/html without OS clipboard), select_text, perform_secondary_action, scroll, drag, goto, back, forward, reload, close, evaluate, upload_files, wait_for_download, list_downloads, get_dialog, handle_dialog, get_console_logs, get_network_requests, get_network_body, get_cookies, set_cookies, clear_cookies, get_storage, set_storage, wait_for.",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
       inputSchema: {
         type: "object",
         required: ["action"],
         properties: {
-          tab_id: { type: "string", description: "Tab ID (e.g. 'tab-1' or 'safari:w1:t1')." },
-          tab_url: { type: "string", description: "Alternative: match an open tab by URL." },
+          tab_id: { type: "string", description: "Tab ID (e.g. 'ext-tab-42', 'ext:chrome:42', 'tab-1', 'safari:w1:t1')." },
+          tab_url: { type: "string", description: "Match an open tab by URL instead of tab_id." },
           browser_id: { type: "string", description: "Optional browser filter when matching by tab_url." },
           action: {
             type: "string",
@@ -1397,67 +1404,66 @@ export function createComputerUseServer({
             ],
           },
           element_index: { type: "number", description: "Element index [N] from browser_tab_state." },
-          from_element_index: { type: "number", description: "Optional drag start element index [N]." },
-          to_element_index: { type: "number", description: "Optional drag destination element index [N]." },
-          trigger_element_index: { type: "number", description: "For upload_files: button element index [N] that opens a file chooser dialog." },
-          click_element_index: { type: "number", description: "For wait_for_download: element index [N] to click to start the download." },
+          from_element_index: { type: "number", description: "Drag start element index [N]." },
+          to_element_index: { type: "number", description: "Drag end element index [N]." },
+          trigger_element_index: { type: "number", description: "For upload_files: file-chooser button element index [N]." },
+          click_element_index: { type: "number", description: "For wait_for_download: element index [N] to click." },
           selector: { type: "string", description: "CSS selector, 'text=...', or 'role=...' target." },
-          from_selector: { type: "string", description: "Optional drag start selector." },
-          to_selector: { type: "string", description: "Optional drag destination selector." },
-          trigger_selector: { type: "string", description: "For upload_files: CSS/text selector of button that opens a file chooser dialog." },
-          click_selector: { type: "string", description: "For wait_for_download: CSS/text selector to click to start the download." },
+          from_selector: { type: "string", description: "Drag start selector." },
+          to_selector: { type: "string", description: "Drag end selector." },
+          trigger_selector: { type: "string", description: "For upload_files: file-chooser button CSS/text selector." },
+          click_selector: { type: "string", description: "For wait_for_download: CSS/text selector to click." },
           x: { type: "number", description: "Viewport X coordinate." },
           y: { type: "number", description: "Viewport Y coordinate." },
           from_x: { type: "number" },
           from_y: { type: "number" },
           to_x: { type: "number" },
           to_y: { type: "number" },
-          show_cursor: { type: "boolean", description: "Animate the in-tab virtual cursor & highlight overlay for this action (default true)." },
-          dispatch_move_event: { type: "boolean", description: "For hover/move, dispatch mouseMoved event (default true for hover, false for move)." },
-          ripple: { type: "boolean", description: "Emit click-style ripple ring on hover/move (default false)." },
+          show_cursor: { type: "boolean", description: "Animate in-tab virtual cursor & highlight (default true)." },
+          dispatch_move_event: { type: "boolean", description: "For hover/move: dispatch mouseMoved (default true for hover, false for move)." },
+          ripple: { type: "boolean", description: "Emit click ripple on hover/move (default false)." },
           mouse_button: { type: "string", enum: ["left", "right", "middle"] },
           click_count: { type: "number" },
           duration_ms: { type: "number" },
           value: { type: "string", description: "Value for set_value." },
           text: { type: "string", description: "Text for type_text, paste, or select_text." },
-          key: { type: "string", description: "Key or chord (e.g. 'Return', 'super+k', 'Tab')." },
-          format: { type: "string", enum: ["text", "md", "html"] },
+          key: { type: "string", description: "Key/chord ('Return', 'super+k', 'Tab') for press_key or modified click, OR storage key for get_storage." },
+          format: { type: "string", enum: ["text", "md", "html"], description: "Paste format: 'md' converts Markdown to HTML+plain DataTransfer (default 'text')." },
           direction: { type: "string", enum: ["up", "down", "left", "right"] },
           pages: { type: "number" },
           prefix: { type: "string" },
           suffix: { type: "string" },
           selection_type: { type: "string", enum: ["text", "cursor_before", "cursor_after"] },
           secondary_action: { type: "string", description: "Secondary action ('ShowMenu', 'Expand', 'Collapse', 'Increment', 'Decrement')." },
-          url: { type: "string", description: "Target URL for action='goto', 'wait_for_download', 'get_cookies', or 'clear_cookies'." },
-          urls: { type: "array", items: { type: "string" }, description: "URLs filter for action='get_cookies'." },
-          expression: { type: "string", description: "JavaScript expression for action='evaluate'." },
-          files: { type: "array", items: { type: "string" }, description: "Local file paths for action='upload_files'." },
-          prefer_data_transfer: { type: "boolean", description: "For upload_files: force Tier-2 in-page DataTransfer File construction." },
-          accept: { type: "boolean", description: "For handle_dialog: true to accept/OK, false to dismiss/Cancel (default true)." },
-          prompt_text: { type: "string", description: "For handle_dialog: text to enter into window.prompt()." },
-          level: { type: "string", description: "For get_console_logs: optional level filter ('log', 'warn', 'error', 'info', 'debug')." },
-          url_filter: { type: "string", description: "For get_network_requests: case-insensitive URL substring filter." },
-          method: { type: "string", description: "For get_network_requests: HTTP method filter (e.g. 'GET', 'POST')." },
-          status: { type: "number", description: "For get_network_requests: HTTP status code filter (e.g. 200, 500)." },
+          url: { type: "string", description: "URL for goto, wait_for_download, get_cookies, or clear_cookies." },
+          urls: { type: "array", items: { type: "string" }, description: "URLs filter for get_cookies." },
+          expression: { type: "string", description: "JS expression for action='evaluate'." },
+          files: { type: "array", items: { type: "string" }, description: "Local file paths for upload_files." },
+          prefer_data_transfer: { type: "boolean", description: "For upload_files: force in-page DataTransfer File fallback." },
+          accept: { type: "boolean", description: "For handle_dialog: accept/OK (true) or dismiss (false), default true." },
+          prompt_text: { type: "string", description: "For handle_dialog: text for window.prompt()." },
+          level: { type: "string", description: "For get_console_logs: level filter ('log', 'warn', 'error', 'info', 'debug')." },
+          url_filter: { type: "string", description: "For get_network_requests: case-insensitive URL substring." },
+          method: { type: "string", description: "For get_network_requests: HTTP method filter ('GET', 'POST')." },
+          status: { type: "number", description: "For get_network_requests: HTTP status code filter." },
           request_id: { type: "string", description: "For get_network_body: requestId from get_network_requests." },
           domain: { type: "string", description: "Cookie domain filter for get_cookies / clear_cookies." },
           name: { type: "string", description: "Cookie name filter for get_cookies / clear_cookies." },
           cookies: {
             type: "array",
-            description: "Cookies array ({ name, value, url?, domain?, path?, secure?, httpOnly?, sameSite?, expires? }) for set_cookies.",
+            description: "Cookies ({ name, value, url?, domain?, path?, secure?, httpOnly?, sameSite?, expires? }) for set_cookies.",
             items: { type: "object", additionalProperties: true },
           },
-          all_browser: { type: "boolean", description: "For clear_cookies on non-extension CDP browsers: clear all browser cookies." },
+          all_browser: { type: "boolean", description: "For clear_cookies on non-extension CDP: clear all cookies." },
           storage_type: { type: "string", enum: ["local", "session"], description: "For get_storage / set_storage: 'local' or 'session' (default 'local')." },
-          key: { type: "string", description: "Key chord for press_key/click, OR single storage key for get_storage." },
           entries: { type: "object", additionalProperties: true, description: "Key-value map to write for set_storage." },
           remove_keys: { type: "array", items: { type: "string" }, description: "Keys to remove for set_storage." },
           clear: { type: "boolean", description: "Clear buffer/storage for get_console_logs, get_network_requests, or set_storage." },
-          limit: { type: "number", description: "Max entries to return for list_downloads, get_console_logs, or get_network_requests." },
+          limit: { type: "number", description: "Max entries for list_downloads, get_console_logs, or get_network_requests." },
           timeout_ms: { type: "number", description: "Timeout in ms for wait_for, upload_files, or wait_for_download." },
-          return_state: { type: "boolean", description: "Automatically return updated AX state diff after action (default true for mutations, false for inspection queries)." },
+          return_state: { type: "boolean", description: "Return updated AX state diff after action (default true for mutations, false for queries)." },
           include_screenshot: { type: "boolean", description: "Include updated live screenshot (default false)." },
-          include_cursor: { type: "boolean", description: "Include virtual cursor overlay in returned screenshot (default false)." },
+          include_cursor: { type: "boolean", description: "Include virtual cursor overlay in screenshot (default false)." },
         },
       },
       handler: runBrowserTabAction,
@@ -1466,7 +1472,8 @@ export function createComputerUseServer({
     {
       name: "browser_manage",
       description:
-        "Manage browser sessions, Chrome Tab Groups, tab ownership/lifecycle, history, and bookmarks via the Antigravity Browser Extension bridge: status, list_tab_groups, create_tab_group, group_tabs, update_tab_group, name_session, ungroup_tabs, claim_tab (in-place without moving user's tab), mark_tab ('deliverable' | 'handoff' | 'scratch'), finalize_session (closes scratch tabs + detaches debuggers so Chrome/Brave banner vanishes), search_history, list_bookmarks, create_bookmark.",
+        "Manage browser sessions, Chrome Tab Groups, tab ownership, history, and bookmarks via Antigravity Extension: status, list_tab_groups, create_tab_group, group_tabs, update_tab_group, name_session, ungroup_tabs, claim_tab (in-place without moving user's tab), mark_tab ('deliverable' | 'handoff' | 'scratch'), finalize_session (closes scratch tabs + detaches debuggers), search_history, list_bookmarks, create_bookmark.",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
       inputSchema: {
         type: "object",
         properties: {
@@ -1487,17 +1494,17 @@ export function createComputerUseServer({
               "list_bookmarks",
               "create_bookmark",
             ],
-            description: "Browser management operation (default 'status').",
+            description: "Management operation (default 'status').",
           },
-          browser_id: { type: "string", description: "Optional target extension browser ID or brand (e.g. 'brave', 'chrome', 'ext-brave')." },
+          browser_id: { type: "string", description: "Target extension browser ID or brand (e.g. 'brave', 'chrome', 'ext-brave')." },
           session_id: { type: "string", description: "Agent session ID (default 'default')." },
-          tab_id: { type: "string", description: "Single tab ID (e.g. 'tab-1' or numeric Chrome tabId) for claim_tab / mark_tab / group_tabs." },
+          tab_id: { type: "string", description: "Single tab ID ('ext-tab-42', 'tab-1', or Chrome tabId) for claim_tab / mark_tab / group_tabs." },
           tab_ids: {
             type: "array",
             items: { anyOf: [{ type: "string" }, { type: "number" }] },
-            description: "Tab IDs (e.g. ['tab-1', 'tab-2'] or Chrome tabIds) for create_tab_group / group_tabs / ungroup_tabs.",
+            description: "Tab IDs (['ext-tab-42', 'tab-1'] or Chrome tabIds) for create_tab_group / group_tabs / ungroup_tabs.",
           },
-          group_id: { type: "number", description: "Existing Chrome Tab Group ID for group_tabs or update_tab_group." },
+          group_id: { type: "number", description: "Chrome Tab Group ID for group_tabs or update_tab_group." },
           window_id: { type: "number", description: "Optional Chrome windowId filter/target." },
           title: { type: "string", description: "Title for Tab Group or bookmark." },
           name: { type: "string", description: "Session / Tab Group name for name_session or group_tabs." },
@@ -1512,14 +1519,14 @@ export function createComputerUseServer({
             enum: ["deliverable", "handoff", "scratch"],
             description: "Tab lifecycle status for action='mark_tab'.",
           },
-          activate: { type: "boolean", description: "For mark_tab status='handoff': focus the tab for the user (default true on handoff)." },
+          activate: { type: "boolean", description: "For mark_tab status='handoff': focus tab for user (default true)." },
           close_scratch_tabs: { type: "boolean", description: "For finalize_session: close unmarked agent-created scratch tabs (default true)." },
-          detach_all: { type: "boolean", description: "For finalize_session: detach chrome.debugger from all attached tabs across sessions." },
+          detach_all: { type: "boolean", description: "For finalize_session: detach debugger from all attached tabs across sessions." },
           query: { type: "string", description: "Search query for search_history or list_bookmarks." },
           url: { type: "string", description: "Bookmark URL for create_bookmark." },
           parent_id: { type: "string", description: "Optional parent bookmark folder ID for create_bookmark." },
           max_results: { type: "number", description: "Max results for search_history (default 25)." },
-          count: { type: "number", description: "Max recent bookmarks for list_bookmarks when query is omitted (default 25)." },
+          count: { type: "number", description: "Max recent bookmarks when query omitted (default 25)." },
         },
       },
       handler: runBrowserManage,
@@ -1528,7 +1535,8 @@ export function createComputerUseServer({
     {
       name: "cursor_control",
       description:
-        "Inspect, move, hover, highlight, hide, clear, or configure the Codex-style visual cursor & element bounding-box overlays across macOS windows (native 60fps AppKit overlay windows) and browser tabs (ShadowRoot CSS overlays).",
+        "Inspect, move, hover, highlight, hide, clear, or configure visual cursor & bounding-box overlays on macOS windows (60fps AppKit) and browser tabs (ShadowRoot CSS).",
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
       inputSchema: {
         type: "object",
         properties: {
@@ -1538,23 +1546,22 @@ export function createComputerUseServer({
             description: "Cursor operation (default 'get_state').",
           },
           window_id: { type: "number", description: "Target macOS window ID." },
-          app: { type: "string", description: "Target macOS application name or bundle ID." },
+          app: { type: "string", description: "Target macOS app name or bundle ID." },
           window_title: { type: "string", description: "Target macOS window title substring." },
-          tab_id: { type: "string", description: "Target browser tab ID (e.g. 'tab-1')." },
+          tab_id: { type: "string", description: "Target browser tab ID (e.g. 'ext-tab-42', 'tab-1')." },
           tab_url: { type: "string", description: "Target browser tab URL match." },
-          element_index: { type: "number", description: "Target AX/DOM element index [N] to glide to or highlight." },
-          selector: { type: "string", description: "CSS or 'text=...' selector when targeting a browser tab." },
+          element_index: { type: "number", description: "Element index [N] to glide to or highlight." },
+          selector: { type: "string", description: "CSS or 'text=...' selector for a browser tab." },
           x: { type: "number", description: "Window-relative (or viewport) X coordinate." },
           y: { type: "number", description: "Window-relative (or viewport) Y coordinate." },
-          width: { type: "number", description: "Optional highlight box width when specifying (x, y)." },
-          height: { type: "number", description: "Optional highlight box height when specifying (x, y)." },
-          global_coordinates: { type: "boolean", description: "Interpret macOS (x, y) as global screen coordinates instead of window-relative." },
-          badge: { type: "string", description: "Optional frosted pill badge label next to the cursor (e.g. 'Inspect', 'Click', 'Target')." },
-          ripple: { type: "boolean", description: "Emit an expanding concentric ripple ring at the target." },
-          dispatch_move_event: { type: "boolean", description: "Also post a background mouseMoved event to the target window/tab." },
-          enabled: { type: "boolean", description: "For action='configure': enable or disable virtual cursor overlays globally." },
-          idle_timeout_ms: { type: "number", description: "For action='configure': idle auto-fade timeout in milliseconds (400–30000, default 8000)." },
-          glide_enabled: { type: "boolean", description: "For action='configure': enable smooth cursor glide animations vs instant jumps." },
+          width: { type: "number", description: "Optional highlight width when specifying (x, y)." },
+          height: { type: "number", description: "Optional highlight height when specifying (x, y)." },
+          global_coordinates: { type: "boolean", description: "Interpret macOS (x, y) as global screen coordinates." },
+          ripple: { type: "boolean", description: "Emit expanding ripple ring at target." },
+          dispatch_move_event: { type: "boolean", description: "Post background mouseMoved event to target." },
+          enabled: { type: "boolean", description: "For configure: enable/disable virtual cursor overlays." },
+          idle_timeout_ms: { type: "number", description: "For configure: idle auto-fade timeout ms (400-30000, default 8000)." },
+          glide_enabled: { type: "boolean", description: "For configure: enable smooth glide animations." },
         },
       },
       handler: runCursorControl,
@@ -1563,23 +1570,24 @@ export function createComputerUseServer({
     {
       name: "batch_execute",
       description:
-        "Execute multiple operations across ANY combination of macOS windows, window layouts, app launches, virtual cursors, and multiple browser tabs in ONE single click/call (parallel by default).",
+        "Execute multiple operations across macOS windows, layouts, app launches, virtual cursors, and browser tabs in ONE call (parallel by default).",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
       inputSchema: {
         type: "object",
         required: ["steps"],
         properties: {
           parallel: {
             type: "boolean",
-            description: "Run all steps concurrently via Promise.allSettled (default true). Set false for strict sequential order.",
+            description: "Run all steps concurrently via Promise.allSettled (default true); false for sequential.",
           },
           stop_on_error: {
             type: "boolean",
-            description: "When parallel=false, stop remaining steps if a step fails (default false).",
+            description: "When parallel=false, stop on first step failure (default false).",
           },
           steps: {
             type: "array",
             description:
-              "Heterogeneous steps to execute. Each item specifies 'kind' ('window_action', 'get_window_state', 'manage_windows', 'launch_app', 'browser_open_tab', 'browser_tab_state', 'browser_tab_action', 'browser_manage', 'cursor_control') plus that tool's parameters.",
+              "Steps to execute. Each item sets 'kind' plus that tool's arguments.",
             items: {
               type: "object",
               required: ["kind"],
@@ -1659,18 +1667,19 @@ export function createComputerUseServer({
     {
       name: "js",
       description:
-        "Codex-identical persistent JavaScript REPL (cua_repl). Top-level bindings persist across calls. Exposes `cua` (getState, getApp, launchApp, getWindowState, manageWindows, createBrowserTab, getBrowserTab, getBrowser, cursor), `sky` (Sky macOS Window & Desktop APIs), `agent.browsers`, and `nodeRepl` (emitImage, emitMarkdown, write). Ideal for complex multi-window & multi-tab workflows with Promise.all.",
+        "Persistent Codex-parity JS REPL (cua_repl). Top-level bindings persist; first cua.getState()/getApp()/getTab()/getBrowser() emits inline API quickstart. Exposes cua (Playwright-parity locator(), turnEnded(), windows, tabs), sky, agent.browsers, and nodeRepl (emitImage, emitMarkdown, write, cwd, withSuspendedTimeout).",
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
       inputSchema: {
         type: "object",
         required: ["code"],
         properties: {
           code: {
             type: "string",
-            description: "Top-level async JavaScript statements to run in the persistent cua_repl context.",
+            description: "Top-level async JS statements for persistent cua_repl.",
           },
           timeout_ms: {
             type: "number",
-            description: "Execution timeout in milliseconds (default 45000).",
+            description: "Execution timeout ms (default 45000).",
           },
         },
       },
@@ -1682,7 +1691,8 @@ export function createComputerUseServer({
 
     {
       name: "js_reset",
-      description: "Reset the persistent JavaScript REPL context (`js`) and clear cached Accessibility diff baselines.",
+      description: "Reset persistent cua_repl context (`js`) and cached AX diff baselines.",
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
       inputSchema: {
         type: "object",
         properties: {},
@@ -1695,21 +1705,22 @@ export function createComputerUseServer({
 
     {
       name: "permissions",
-      description: "Check or request macOS Accessibility and Screen Recording TCC permissions.",
+      description: "Check or request macOS Accessibility & Screen Recording TCC permissions (and displaySleepPrevented status).",
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
       inputSchema: {
         type: "object",
         properties: {
           request: {
             type: "boolean",
-            description: "If true, trigger macOS system permission prompt(s) for missing permissions.",
+            description: "Trigger macOS permission prompts for missing permissions.",
           },
           prompt_accessibility: {
             type: "boolean",
-            description: "Prompt for Accessibility access when request=true (default true).",
+            description: "Prompt Accessibility when request=true (default true).",
           },
           prompt_screen_capture: {
             type: "boolean",
-            description: "Prompt for Screen Recording access when request=true (default false).",
+            description: "Prompt Screen Recording when request=true (default false).",
           },
         },
       },

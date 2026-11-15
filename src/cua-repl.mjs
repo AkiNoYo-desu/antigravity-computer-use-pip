@@ -1,6 +1,14 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs/promises";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+
+const CUA_REPL_QUICKSTART_TEXT = [
+  "[cua_repl API quickstart]",
+  "- macOS Desktop: const app = await cua.getApp('Safari'); await app.click(el); await app.typeText(el, 'hi'); await app.pressKey('cmd+l');",
+  "- Browser Tabs: const tab = await cua.getTab() / createBrowserTab(browserId, url); await tab.getByRole('button', { name: 'Submit' }).click();",
+  "- Utilities: await tab.domSnapshot(); await nodeRepl.withSuspendedTimeout(fn); nodeRepl.cwd(); await cua.turnEnded();",
+].join("\n");
 
 /**
  * Extract top-level declared variable/function/class identifiers so they persist
@@ -312,13 +320,122 @@ export class CUAReplRuntime {
     this.browserManager = browserManager;
     this.diffTracker = diffTracker;
     this.activeCollector = null;
+    this.execStorage = new AsyncLocalStorage();
+    this._didEmitQuickstart = false;
+    this._pendingQuickstart = false;
     this.context = null;
     this.initContext();
   }
 
   reset() {
     this.diffTracker.reset();
+    this._didEmitQuickstart = false;
+    this._pendingQuickstart = false;
     this.initContext();
+  }
+
+  _assertNotAborted() {
+    const store = this.execStorage.getStore();
+    if (store?.aborted) {
+      throw new Error(store.reason || "cua_repl execution aborted after turn timeout");
+    }
+  }
+
+  _wrapActionObject(obj, syncMethods = null) {
+    if (!obj || typeof obj !== "object") return obj;
+    const out = {};
+    for (const [k, desc] of Object.entries(Object.getOwnPropertyDescriptors(obj))) {
+      if (typeof desc.value === "function") {
+        const orig = desc.value;
+        if (syncMethods?.has(k)) {
+          out[k] = (...args) => {
+            this._assertNotAborted();
+            return orig.apply(obj, args);
+          };
+        } else {
+          out[k] = async (...args) => {
+            this._assertNotAborted();
+            return await orig.apply(obj, args);
+          };
+        }
+      } else {
+        Object.defineProperty(out, k, desc);
+      }
+    }
+    return out;
+  }
+
+  _wrapLocatorWithGuard(loc) {
+    if (!loc || typeof loc !== "object") return loc;
+    const chainFactories = new Set([
+      "locator",
+      "getByRole",
+      "getByText",
+      "getByLabel",
+      "getByPlaceholder",
+      "getByTestId",
+      "first",
+      "last",
+      "nth",
+      "filter",
+    ]);
+    const wrapped = {};
+    for (const [k, fn] of Object.entries(loc)) {
+      if (typeof fn !== "function") {
+        wrapped[k] = fn;
+        continue;
+      }
+      if (chainFactories.has(k)) {
+        wrapped[k] = (...args) => {
+          this._assertNotAborted();
+          return this._wrapLocatorWithGuard(fn.apply(loc, args));
+        };
+      } else {
+        wrapped[k] = async (...args) => {
+          this._assertNotAborted();
+          return await fn.apply(loc, args);
+        };
+      }
+    }
+    return wrapped;
+  }
+
+  _wrapFrameLocatorWithGuard(floc) {
+    if (!floc || typeof floc !== "object") return floc;
+    const locatorFactories = new Set([
+      "locator",
+      "getByRole",
+      "getByText",
+      "getByLabel",
+      "getByPlaceholder",
+      "getByTestId",
+    ]);
+    const wrapped = {};
+    for (const [k, fn] of Object.entries(floc)) {
+      if (typeof fn !== "function") {
+        wrapped[k] = fn;
+        continue;
+      }
+      if (locatorFactories.has(k)) {
+        wrapped[k] = (...args) => {
+          this._assertNotAborted();
+          return this._wrapLocatorWithGuard(fn.apply(floc, args));
+        };
+      } else {
+        wrapped[k] = async (...args) => {
+          this._assertNotAborted();
+          return await fn.apply(floc, args);
+        };
+      }
+    }
+    return wrapped;
+  }
+
+  maybeQueueQuickstart() {
+    if (!this._didEmitQuickstart) {
+      this._didEmitQuickstart = true;
+      this._pendingQuickstart = true;
+    }
   }
 
   emitText(text) {
@@ -670,7 +787,7 @@ export class CUAReplRuntime {
 
   wrapTabHandle(ctrl) {
     const self = this;
-    return {
+    const handle = {
       get id() {
         return ctrl.id;
       },
@@ -737,9 +854,15 @@ export class CUAReplRuntime {
       forward: () => ctrl.forward(),
       reload: () => ctrl.reload(),
       close: () => ctrl.close(),
-      evaluate: (expr) => ctrl.evaluate(expr),
-      locator: (sel) => ctrl.locator(sel),
-      frameLocator: (sel) => ctrl.frameLocator(sel),
+      evaluate: (expr, opts) => ctrl.evaluate(expr, opts),
+      domSnapshot: (opts) => ctrl.domSnapshot?.(opts),
+      locator: (sel) => self._wrapLocatorWithGuard(ctrl.locator(sel)),
+      getByRole: (role, opts) => self._wrapLocatorWithGuard(ctrl.getByRole?.(role, opts)),
+      getByText: (text, opts) => self._wrapLocatorWithGuard(ctrl.getByText?.(text, opts)),
+      getByLabel: (text, opts) => self._wrapLocatorWithGuard(ctrl.getByLabel?.(text, opts)),
+      getByPlaceholder: (text, opts) => self._wrapLocatorWithGuard(ctrl.getByPlaceholder?.(text, opts)),
+      getByTestId: (testId, opts) => self._wrapLocatorWithGuard(ctrl.getByTestId?.(testId, opts)),
+      frameLocator: (sel) => self._wrapFrameLocatorWithGuard(ctrl.frameLocator(sel)),
       uploadFiles: (target, files, opts) => ctrl.uploadFiles(target, files, opts),
       waitFor: (selOrMs, timeout) => ctrl.waitFor(selOrMs, timeout),
       waitForDownload: (opts) => ctrl.waitForDownload(opts),
@@ -767,22 +890,60 @@ export class CUAReplRuntime {
       markScratch: (opts) => ctrl.markScratch?.(opts),
       detach: () => ctrl.detach?.(),
     };
+    const syncTabMethods = new Set([
+      "locator",
+      "getByRole",
+      "getByText",
+      "getByLabel",
+      "getByPlaceholder",
+      "getByTestId",
+      "frameLocator",
+      "logs",
+      "getConsoleLogs",
+      "network",
+      "getNetworkRequests",
+      "getDialog",
+      "getCursorState",
+    ]);
+    return self._wrapActionObject(handle, syncTabMethods);
   }
 
   buildGlobals() {
     const self = this;
 
     const nodeRepl = {
+      cwd() {
+        return process.cwd();
+      },
+      async withSuspendedTimeout(fn) {
+        if (typeof fn !== "function") {
+          throw new TypeError("nodeRepl.withSuspendedTimeout requires a function");
+        }
+        self._assertNotAborted();
+        const store = self.execStorage.getStore();
+        if (!store?.suspend) {
+          return await fn();
+        }
+        store.suspend();
+        try {
+          return await fn();
+        } finally {
+          store.resume();
+        }
+      },
       write(...args) {
+        self._assertNotAborted();
         const formatted = args
           .map((a) => (typeof a === "string" ? a : JSON.stringify(a, null, 2)))
           .join(" ");
         self.emitText(formatted);
       },
       emitMarkdown(md) {
+        self._assertNotAborted();
         self.emitText(String(md ?? ""));
       },
       async emitImage(img) {
+        self._assertNotAborted();
         await self.emitImageInput(img);
       },
     };
@@ -913,6 +1074,8 @@ export class CUAReplRuntime {
       },
 
       async getState(options = {}) {
+        self._assertNotAborted();
+        self.maybeQueueQuickstart();
         const [apps, windows, browsers, permissions] = await Promise.all([
           self.macBridge.listApps({ runningOnly: true }).catch(() => []),
           self.macBridge.listWindows({ includeMinimized: true }).catch(() => []),
@@ -927,6 +1090,7 @@ export class CUAReplRuntime {
       },
 
       async listApps(options = {}) {
+        self._assertNotAborted();
         const apps = await self.macBridge.listApps({ runningOnly: Boolean(options.runningOnly) });
         if (options.emit !== false) {
           self.emitText(JSON.stringify(apps, null, 2));
@@ -935,6 +1099,7 @@ export class CUAReplRuntime {
       },
 
       async listWindows(options = {}) {
+        self._assertNotAborted();
         const wins = await self.macBridge.listWindows({
           app: options.app,
           includeMinimized: options.includeMinimized ?? true,
@@ -946,6 +1111,8 @@ export class CUAReplRuntime {
       },
 
       async getApp(target, options = {}) {
+        self._assertNotAborted();
+        self.maybeQueueQuickstart();
         let params;
         if (typeof target === "string") {
           params = { app: target, autoLaunch: true };
@@ -967,10 +1134,11 @@ export class CUAReplRuntime {
         if (options.emit !== false) {
           self.emitText(st.stateText);
         }
-        return self.wrapMacAppHandle(st);
+        return self._wrapActionObject(self.wrapMacAppHandle(st));
       },
 
       async listBrowsers(options = {}) {
+        self._assertNotAborted();
         const browsers = await self.browserManager.listBrowsersWithTabs();
         if (options.emit !== false) {
           self.emitText(JSON.stringify(browsers, null, 2));
@@ -979,6 +1147,7 @@ export class CUAReplRuntime {
       },
 
       async listTabs(options = {}) {
+        self._assertNotAborted();
         const tabs = await self.browserManager.listTabs({ browser: options.browser });
         if (options.emit !== false) {
           self.emitText(JSON.stringify(tabs, null, 2));
@@ -987,6 +1156,8 @@ export class CUAReplRuntime {
       },
 
       async getBrowser(options = {}) {
+        self._assertNotAborted();
+        self.maybeQueueQuickstart();
         const browsers = await self.browserManager.listBrowsersWithTabs();
         let chosen = browsers[0];
         if (options.id) {
@@ -1069,6 +1240,8 @@ export class CUAReplRuntime {
       browserManage: (action, params = {}) => self.browserManager.manage(action, params),
 
       async createBrowserTab(browserId, url = "about:blank", options = {}) {
+        self._assertNotAborted();
+        self.maybeQueueQuickstart();
         const ctrl = await self.browserManager.createTab(browserId, url, options);
         const handle = self.wrapTabHandle(ctrl);
         const ax = await ctrl.getAXState();
@@ -1079,6 +1252,8 @@ export class CUAReplRuntime {
       },
 
       async getTab(reference, options = {}) {
+        self._assertNotAborted();
+        self.maybeQueueQuickstart();
         const ctrl = await self.browserManager.getTab(reference, options);
         const handle = self.wrapTabHandle(ctrl);
         const ax = await ctrl.getAXState();
@@ -1090,6 +1265,28 @@ export class CUAReplRuntime {
 
       async getBrowserTab(reference, options = {}) {
         return this.getTab(reference, options);
+      },
+
+      async turnEnded(options = {}) {
+        self._assertNotAborted();
+        const cleared = await Promise.all([
+          options.clearCursors === false
+            ? null
+            : self.macBridge?.cursorControl?.({ action: "clear_all" }).catch(() => null),
+          options.clearCursors === false
+            ? null
+            : self.browserManager?.clearAllCursors?.().catch(() => null),
+        ]);
+        let finalized = null;
+        if (options.finalizeSession) {
+          finalized = await self.browserManager?.manage?.("finalize_session", options).catch(() => null);
+        }
+        return {
+          ok: true,
+          endedAt: Date.now(),
+          cursorsCleared: options.clearCursors !== false && Boolean(cleared[0] || cleared[1]),
+          ...(finalized ? { finalized } : {}),
+        };
       },
 
       async manageWindows(opts) {
@@ -1322,16 +1519,57 @@ export class CUAReplRuntime {
     const collector = [];
     this.activeCollector = collector;
 
-    let timer;
+    let timer = null;
+    let settled = false;
+    let rejectTimeout = null;
+    const execToken = {
+      aborted: false,
+      reason: null,
+      remainingMs: Math.max(1, Number(timeoutMs) || 45000),
+      armedAt: Date.now(),
+      suspendedDepth: 0,
+      suspend: () => {
+        if (execToken.suspendedDepth === 0 && timer) {
+          clearTimeout(timer);
+          timer = null;
+          execToken.remainingMs = Math.max(0, execToken.remainingMs - (Date.now() - execToken.armedAt));
+        }
+        execToken.suspendedDepth += 1;
+      },
+      resume: () => {
+        execToken.suspendedDepth = Math.max(0, execToken.suspendedDepth - 1);
+        if (execToken.suspendedDepth === 0 && !settled && !execToken.aborted) {
+          if (execToken.remainingMs <= 0) {
+            onTimeout();
+          } else {
+            execToken.armedAt = Date.now();
+            timer = setTimeout(onTimeout, execToken.remainingMs);
+            timer.unref?.();
+          }
+        }
+      },
+    };
+
+    let promise = null;
+    const onTimeout = () => {
+      if (settled) return;
+      execToken.aborted = true;
+      execToken.reason = `cua_repl execution timed out after ${timeoutMs}ms`;
+      promise?.catch?.(() => {});
+      rejectTimeout?.(new Error(execToken.reason));
+    };
+
     try {
+      const timeoutPromise = new Promise((_, reject) => {
+        rejectTimeout = reject;
+        execToken.armedAt = Date.now();
+        timer = setTimeout(onTimeout, execToken.remainingMs);
+        timer.unref?.();
+      });
+
       const script = new vm.Script(wrapped, { filename: "cua_repl.mjs" });
-      const promise = script.runInContext(this.context);
-      const returnValue = await Promise.race([
-        promise,
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`cua_repl execution timed out after ${timeoutMs}ms`)), timeoutMs);
-        }),
-      ]);
+      promise = this.execStorage.run(execToken, () => script.runInContext(this.context));
+      const returnValue = await Promise.race([promise, timeoutPromise]);
 
       if (returnValue !== undefined && collector.length === 0) {
         const serialized =
@@ -1340,11 +1578,16 @@ export class CUAReplRuntime {
           collector.push({ type: "text", text: serialized });
         }
       }
+      if (this._pendingQuickstart) {
+        this._pendingQuickstart = false;
+        collector.push({ type: "text", text: CUA_REPL_QUICKSTART_TEXT });
+      }
       if (collector.length === 0) {
         collector.push({ type: "text", text: "(Executed successfully)" });
       }
       return collector;
     } finally {
+      settled = true;
       if (timer) clearTimeout(timer);
       this.activeCollector = null;
     }
