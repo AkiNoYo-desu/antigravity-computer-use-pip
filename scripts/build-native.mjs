@@ -25,8 +25,8 @@ function stripQuarantineAndSign(binPath) {
   run("codesign", ["--force", "--sign", "-", binPath]);
 }
 
-function buildUniversalOrNative(srcRel, outRel) {
-  const srcPath = path.join(ROOT, srcRel);
+function buildUniversalOrNative(srcRels, outRel) {
+  const srcPaths = (Array.isArray(srcRels) ? srcRels : [srcRels]).map((rel) => path.join(ROOT, rel));
   const outPath = path.join(ROOT, outRel);
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
 
@@ -46,10 +46,10 @@ function buildUniversalOrNative(srcRel, outRel) {
       "IOKit",
       "-file-prefix-map",
       `${ROOT}=.`,
-      srcPath,
+      ...srcPaths,
     ];
-    const armRes = run(swiftc, [...commonFlags, "-target", "arm64-apple-macosx13.0", "-o", armOut]);
-    const x64Res = run(swiftc, [...commonFlags, "-target", "x86_64-apple-macosx13.0", "-o", x64Out]);
+    const armRes = run(swiftc, [...commonFlags, "-target", "arm64-apple-macosx14.0", "-o", armOut]);
+    const x64Res = run(swiftc, [...commonFlags, "-target", "x86_64-apple-macosx14.0", "-o", x64Out]);
 
     if (armRes.status === 0 && x64Res.status === 0) {
       const lipoRes = run("lipo", ["-create", "-output", outPath, armOut, x64Out]);
@@ -64,7 +64,7 @@ function buildUniversalOrNative(srcRel, outRel) {
     const hostRes = run(swiftc, [...commonFlags, "-o", outPath]);
     if (hostRes.status !== 0) {
       throw new Error(
-        `Failed to compile ${srcRel}:\n${hostRes.stderr || armRes.stderr || hostRes.error?.message || "swiftc not found (install Xcode Command Line Tools: xcode-select --install)"}`,
+        `Failed to compile ${srcPaths.join(", ")}:\n${hostRes.stderr || armRes.stderr || hostRes.error?.message || "swiftc not found (install Xcode Command Line Tools: xcode-select --install)"}`,
       );
     }
     stripQuarantineAndSign(outPath);
@@ -76,7 +76,7 @@ function buildUniversalOrNative(srcRel, outRel) {
   }
 }
 
-buildUniversalOrNative("native/MacCUAHelper.swift", "bin/mac-cua-helper");
+buildUniversalOrNative(["native/MacCUAHelper.swift", "native/PiPPanel.swift"], "bin/mac-cua-helper");
 
 if (fs.existsSync(path.join(ROOT, "test/fixtures/TestCocoaApp.swift"))) {
   buildUniversalOrNative(

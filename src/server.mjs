@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import { pathToFileURL } from "node:url";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { AXDiffTracker } from "./diff.mjs";
 import { MacBridge } from "./mac-bridge.mjs";
 import { BrowserManager } from "./cdp-client.mjs";
 import { CUAReplRuntime } from "./cua-repl.mjs";
 import { MCPStdioServer } from "./protocol.mjs";
+import { SETTINGS_PATH, readComputerUseSettings } from "./settings-store.mjs";
 
 const SERVER_INSTRUCTIONS = `Unified Computer Use MCP Server (17 tools: macOS Desktop + Extension-First Browser + cua_repl).
 
@@ -47,6 +50,7 @@ export function createComputerUseServer({
     new BrowserManager({ diffTracker, macBridge, jxaRunner, extensionSockDir });
   browserManager.setMacBridge?.(macBridge);
   const repl = new CUAReplRuntime({ macBridge, browserManager, diffTracker });
+  let lastWindowId = 0;
 
   async function runGetWindowState(args = {}) {
     const windowId = args.window_id ?? args.windowId;
@@ -90,6 +94,7 @@ export function createComputerUseServer({
     });
 
     const content = [{ type: "text", text: st.stateText }];
+    if (st.windowId) lastWindowId = Number(st.windowId);
     if (st.screenshot) {
       content.push({
         type: "image",
@@ -111,6 +116,7 @@ export function createComputerUseServer({
     if (!action) {
       throw new TypeError("window_action requires 'action'");
     }
+    if (windowId != null) lastWindowId = Number(windowId);
 
     const payload = {
       ...(windowId != null ? { windowId: Number(windowId) } : {}),
@@ -1665,6 +1671,42 @@ export function createComputerUseServer({
     },
 
     {
+      name: "preview",
+      description:
+        "Codex-parity picture-in-picture preview: show a live mini-window mirroring a macOS app window (reverse-engineered from Codex Computer Use — 8pt corners, 400pt max edge, hover close button, drag/resize). By default attaches as a child-style overlay to Antigravity's main window (moves, minimizes, and layers with the host window); pass host_window_id=0 for standalone floating mode. action=start needs window_id (or reuses the last window touched by get_window_state/window_action); action=stop hides it; action=status reports capture stats.",
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+      inputSchema: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["start", "stop", "status"], description: "Default: start." },
+          window_id: { type: "number", description: "Target window ID from list_windows/get_state. Omit to reuse the last touched window." },
+          host_window_id: { type: "number", description: "Host window ID to attach to as a child overlay (default: auto-detect Antigravity's main window; pass 0 for standalone floating mode)." },
+          fps: { type: "number", description: "Capture frame rate 1-60 (default 30)." },
+          max_display_size: { type: "number", description: "Max edge in points (default 400, Codex parity)." },
+        },
+      },
+      handler: async (args = {}) => {
+        const action = String(args.action ?? "start").trim().toLowerCase();
+        if (action === "status") return macBridge.request("preview_status", {});
+        if (action === "stop") return macBridge.request("preview_stop", {});
+        const windowId = Number(args.window_id ?? lastWindowId);
+        if (!Number.isFinite(windowId) || windowId <= 0) {
+          throw new TypeError("preview start requires window_id (or call get_window_state first)");
+        }
+        return macBridge.request(
+          "preview_start",
+          {
+            window_id: windowId,
+            ...(args.host_window_id != null ? { host_window_id: Number(args.host_window_id) } : {}),
+            ...(args.fps != null ? { fps: Number(args.fps) } : {}),
+            ...(args.max_display_size != null ? { max_display_size: Number(args.max_display_size) } : {}),
+          },
+          20000,
+        );
+      },
+    },
+
+    {
       name: "js",
       description:
         "Persistent Codex-parity JS REPL (cua_repl). Top-level bindings persist; first cua.getState()/getApp()/getTab()/getBrowser() emits inline API quickstart. Exposes cua (Playwright-parity locator(), turnEnded(), windows, tabs), sky, agent.browsers, and nodeRepl (emitImage, emitMarkdown, write, cwd, withSuspendedTimeout).",
@@ -1736,14 +1778,48 @@ export function createComputerUseServer({
     },
   ];
 
+  const guardedTools = tools.map((tool) => ({
+    ...tool,
+    handler: async (args = {}) => {
+      const settings = readComputerUseSettings();
+      const isStopPreview = tool.name === "preview" && String(args?.action ?? "").trim().toLowerCase() === "stop";
+      if (!settings.computerUseEnabled && tool.name !== "permissions" && !isStopPreview) {
+        throw new Error("Computer Use is disabled in Antigravity Settings. Enable it in Settings -> Computer Use & 畫中畫.");
+      }
+      if (tool.name === "preview" && String(args?.action ?? "start").trim().toLowerCase() === "start" && !settings.pipEnabled) {
+        throw new Error("畫中畫 (PiP) is disabled in Antigravity Settings. Enable it in Settings -> Computer Use & 畫中畫.");
+      }
+      return tool.handler(args);
+    },
+  }));
+
+  let lastKnownPipEnabled = readComputerUseSettings().pipEnabled;
+  let lastKnownCuaEnabled = readComputerUseSettings().computerUseEnabled;
+  const settingsWatcher = () => {
+    const s = readComputerUseSettings();
+    if ((lastKnownPipEnabled && !s.pipEnabled) || (lastKnownCuaEnabled && !s.computerUseEnabled)) {
+      if (macBridge.proc && !macBridge.proc.killed && macBridge.proc.exitCode === null) {
+        macBridge.request("preview_stop", {}).catch(() => {});
+      }
+    }
+    lastKnownPipEnabled = s.pipEnabled;
+    lastKnownCuaEnabled = s.computerUseEnabled;
+  };
+  try {
+    fs.watchFile(SETTINGS_PATH, { interval: 500 }, settingsWatcher);
+  } catch {}
+
   const mcp = new MCPStdioServer({
     name: "computer-use",
     version: "3.0.0",
     instructions: SERVER_INSTRUCTIONS,
-    tools,
+    tools: guardedTools,
     input,
     output,
     onClose: async () => {
+      try {
+        fs.unwatchFile(SETTINGS_PATH, settingsWatcher);
+      } catch {}
       macBridge.close();
       browserManager.closeAll();
     },
@@ -1765,6 +1841,25 @@ const isMain = (() => {
 })();
 
 if (isMain) {
+  // Ensure the Antigravity Settings -> App toggle bridge is running in the background
+  fetch("http://127.0.0.1:19847/settings", { signal: AbortSignal.timeout(300) }).catch(() => {
+    try {
+      const bridgePath = path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        "..",
+        "scripts",
+        "antigravity-settings-bridge.mjs",
+      );
+      if (fs.existsSync(bridgePath)) {
+        const child = spawn(process.execPath, [bridgePath], {
+          detached: true,
+          stdio: "ignore",
+        });
+        child.unref();
+      }
+    } catch {}
+  });
+
   const { mcp } = createComputerUseServer();
   const cleanExit = () => {
     void mcp.shutdown().finally(() => process.exit(0));

@@ -44,6 +44,11 @@ Automate macOS applications, multi-window layouts, and live browsers through the
    - **Rich Paste**: `action: "paste"` with `format: "md"` converts Markdown (`#` headings, bold, italic, code, links, lists, blockquotes) into HTML + RTF + plain text on `NSPasteboard` and restores the user's previous clipboard afterward.
 5. **Visual Cursor (`cursor_control`)**:
    - `get_state`, `move`, `hover`, `highlight`, `hide`, `clear_all`, `configure` across native 60fps AppKit overlays and browser ShadowRoot CSS overlays.
+6. **Picture-in-Picture Preview (`preview`)**:
+   - `action: "start"` with a `window_id` (or omit it to reuse the last window touched by `get_window_state` / `window_action`) shows a Codex-style mini-window mirroring that window live (window-scoped SCStream → AVSampleBufferDisplayLayer). By default it attaches to Antigravity's main window as a child-style overlay (`mode: "child"`, moves/minimizes/layers with the host window); pass `host_window_id` to attach to a specific host window or `host_window_id: 0` for standalone floating mode.
+   - Reverse-engineered Codex parameters: 8pt corner radius, proportional fit capped at 400pt, hover-reveal 22pt close button, drag to move, bottom-right corner to resize, `fps` default 30.
+   - The preview stays visible when the source window is minimized or covered (`userClosed` only flips when the user clicks the close button); `action: "stop"` hides it, `action: "status"` reports `capture.frames` and the layer state.
+   - Use it when the user wants to watch the agent work — call `preview` right after resolving the target window and before the first `window_action`.
 
 ## Persistent JavaScript REPL (`js` / `js_reset`) & `batch_execute`
 

@@ -18,9 +18,9 @@ Use the **`computer-use`** MCP server for macOS desktop automation, Safari contr
   - All 17 tools are already bound directly—call them without reading `<tool>.json`.
   - Pass Side Panel tab IDs formatted as **`ext-tab-<id>`** directly into `browser_tab_state`, `browser_tab_action`, `browser_manage`, and `cursor_control`.
 
-## All 17 `computer-use` Tools
+## All 18 `computer-use` Tools
 
-- **State & macOS Apps/Windows**: `get_state`, `list_apps`, `launch_app`, `list_windows`, `manage_windows`, `get_window_state`, `window_action`, `permissions`
+- **State & macOS Apps/Windows**: `get_state`, `list_apps`, `launch_app`, `list_windows`, `manage_windows`, `get_window_state`, `window_action`, `preview`, `permissions`
 - **Browsers**: `browser_list`, `browser_open_tab`, `browser_tab_state`, `browser_tab_action`, `browser_manage`
 - **Cursor, Batch & REPL**: `cursor_control`, `batch_execute`, `js`, `js_reset`
 

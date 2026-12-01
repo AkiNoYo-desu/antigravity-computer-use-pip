@@ -1,13 +1,13 @@
 {
   "name": "antigravity-computer-use",
-  "displayName": "Antigravity Computer Control",
-  "version": "3.0.0",
-  "description": "Codex-parity macOS desktop, multi-window, and live Chrome/Brave/Safari control via the computer-use MCP server and Antigravity Chrome Side Panel. Handles user-open browser tabs (ext-tab-<id>), multi-app desktop automation, and live 60fps virtual cursor overlays.",
+  "displayName": "Antigravity Computer Use + PiP",
+  "version": "3.1.0",
+  "description": "macOS desktop, multi-window, live browser (Chrome/Brave/Edge/Arc/Safari) control, host-attached Picture-in-Picture window preview (PiP), and native Antigravity Settings → App toggles via the computer-use MCP server.",
   "logo": "assets/logo.png",
-  "repository": "https://github.com/Cassius-stack/antigravity-codex-computer-control",
+  "repository": "https://github.com/AkiNoYo-desu/antigravity-computer-use-pip",
   "suggestedPrompts": [
+    "Find the Clash Verge window with list_windows and open a Picture-in-Picture preview with preview",
     "Open Calculator and Notes, arrange them side by side with manage_windows, and use window_action or js (`cua`) to compute 37 × 24",
-    "Inspect my open browser tabs with browser_list, group research tabs with browser_manage, and summarize the top pages",
-    "Inspect the active tab (`ext-tab-<id>` in Side Panel or browser_open_tab), check console/network/DOM with browser_tab_action, and run finalize_session when done"
+    "Inspect my open browser tabs with browser_list, group research tabs with browser_manage, and summarize the top pages"
   ]
 }

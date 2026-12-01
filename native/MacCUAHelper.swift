@@ -3204,12 +3204,27 @@ func captureScreenCaptureKitWindowImage(windowId: Int, width: Int, height: Int, 
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
             if !Task.isCancelled, let scWin = content.windows.first(where: { Int($0.windowID) == windowId }) {
-                let filter = SCContentFilter(desktopIndependentWindow: scWin)
+                let filter: SCContentFilter
                 let cfg = SCStreamConfiguration()
+                if scWin.isOnScreen,
+                   let display = content.displays.first(where: { $0.frame.intersects(scWin.frame) }) ?? content.displays.first {
+                    filter = SCContentFilter(display: display, including: [scWin])
+                    cfg.sourceRect = CGRect(
+                        x: scWin.frame.origin.x - display.frame.origin.x,
+                        y: scWin.frame.origin.y - display.frame.origin.y,
+                        width: scWin.frame.width,
+                        height: scWin.frame.height
+                    )
+                } else {
+                    filter = SCContentFilter(desktopIndependentWindow: scWin)
+                }
                 // Normalize to 1:1 point resolution matching window-relative AX & click coordinates
                 cfg.width = width
                 cfg.height = height
                 cfg.showsCursor = false
+                cfg.ignoreShadowsDisplay = true
+                cfg.ignoreShadowsSingleWindow = true
+                cfg.shouldBeOpaque = true
                 let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
                 storeCaptured(img)
             }
@@ -5842,6 +5857,27 @@ func handleRequest(_ req: [String: Any]) throws -> Any {
         default:
             throw NSError(domain: "MacCUAHelper", code: 400, userInfo: [NSLocalizedDescriptionKey: "Unknown cursor_control action: \(subAction). Supported: get_state, move, hover, highlight, hide, clear_all, configure"])
         }
+
+    case "preview_start":
+        DisplaySleepAssertionManager.shared.touchActivity()
+        let previewWindowID = asInt(params["window_id"]) ?? 0
+        let previewHostWindowID = asInt(params["host_window_id"])
+        let previewFPS = asInt(params["fps"])
+        let previewMax = asDouble(params["max_display_size"]).map { CGFloat($0) }
+        return try runOnMainSync {
+            try PiPPanelController.shared.start(
+                windowID: previewWindowID,
+                hostWindowID: previewHostWindowID,
+                fps: previewFPS,
+                maxDisplaySize: previewMax
+            )
+        }
+
+    case "preview_stop":
+        return runOnMainSync { PiPPanelController.shared.stop() }
+
+    case "preview_status":
+        return runOnMainSync { PiPPanelController.shared.status() }
 
     default:
         throw NSError(domain: "MacCUAHelper", code: 404, userInfo: [NSLocalizedDescriptionKey: "Unknown method: \(method)"])

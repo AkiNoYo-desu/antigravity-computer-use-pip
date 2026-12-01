@@ -1,7 +1,7 @@
 {
-  "name": "antigravity-codex-computer-control",
-  "version": "3.0.0",
-  "description": "Self-contained macOS Multi-Window App & Live Browser Computer-Use MCP Server + Docked Side Panel MV3 Extension + Antigravity Plugin (Claude/Codex in Chrome & CUA Parity)",
+  "name": "antigravity-computer-use-pip",
+  "version": "3.1.0",
+  "description": "Self-contained macOS Multi-Window App, Host-Attached PiP Preview, Native Settings → App Toggles & Live Browser Computer-Use MCP Server + Docked Side Panel MV3 Extension + Antigravity Plugin",
   "license": "MIT",
   "os": [
     "darwin"
